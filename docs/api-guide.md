@@ -231,8 +231,10 @@ a channel just-in-time when the invoice is paid.
 |--------------------------|-------------------------------------------------------------------------|
 | `Bolt12Receive`          | Create a BOLT12 offer (fixed or variable amount)                        |
 | `Bolt12Send`             | Pay a BOLT12 offer (with optional quantity, payer note, routing config) |
-| `Bolt12SendRefund`       | Create a BOLT12 refund that this node will pay                          |
-| `Bolt12ReceiveRefund`    | Request an incoming payment for a BOLT12 refund                         |
+| `Bolt12SendRefund` / `Bolt12RefundCreate`       | Create a BOLT12 refund (`lnr1`) this node will pay |
+| `Bolt12ReceiveRefund` / `Bolt12RefundReceive`   | Scan an `lnr1` refund and request incoming payment |
+
+See [bolt12-refund-poc.md](bolt12-refund-poc.md) for the LNURL-withdraw comparison and manual test steps.
 | `Bolt12CreatePayerProof` | Create a BOLT 12 payer proof from a successful payment                  |
 
 ### Spontaneous and Unified Send

@@ -680,6 +680,9 @@ pub struct Bolt12SendRefundResponse {
 	/// A BOLT12 refund that the recipient can use to request the refund payment.
 	#[prost(string, tag = "1")]
 	pub refund: ::prost::alloc::string::String,
+	/// Outbound payment identifier used to track this refund in ListPayments, if known.
+	#[prost(string, optional, tag = "2")]
+	pub payment_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Requests payment for a BOLT12 refund from another node.
 /// See more:
@@ -704,6 +707,12 @@ pub struct Bolt12ReceiveRefundResponse {
 	/// The payment hash for the incoming refund payment in hex-encoded form.
 	#[prost(string, tag = "1")]
 	pub payment_hash: ::prost::alloc::string::String,
+	/// The BOLT12 invoice requested from the refund issuer (informational; payment completes via onion flow).
+	#[prost(string, tag = "2")]
+	pub bolt12_invoice: ::prost::alloc::string::String,
+	/// Inbound payment identifier used to track this refund in ListPayments, if already registered.
+	#[prost(string, optional, tag = "3")]
+	pub payment_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Create a BOLT 12 payer proof for a payment this node made.
 /// Inputs come from `PaymentSuccessful`: `payment_id`, `payment_preimage`, and `bolt12_invoice`.

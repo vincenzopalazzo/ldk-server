@@ -344,6 +344,28 @@ pub async fn handle_bolt12_send_refund(
 	serialize_response(response)
 }
 
+pub async fn handle_bolt12_refund_create(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let mut request: Bolt12SendRefundRequest =
+		parse_request_with_route_parameters(args, |request: &mut Bolt12SendRefundRequest| {
+			&mut request.route_parameters
+		})?;
+	if request.expiry_secs == 0 {
+		request.expiry_secs = DEFAULT_EXPIRY_SECS;
+	}
+	let response = client.bolt12_refund_create(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_bolt12_refund_receive(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: Bolt12ReceiveRefundRequest = parse_request(args)?;
+	let response = client.bolt12_refund_receive(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
 pub async fn handle_bolt12_receive_refund(
 	client: &LdkServerClient, args: Value,
 ) -> Result<Value, McpError> {

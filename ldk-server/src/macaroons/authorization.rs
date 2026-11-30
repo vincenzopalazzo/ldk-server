@@ -45,6 +45,8 @@ mod tests {
 			("Bolt12Send", Some("payments:send")),
 			("Bolt12SendRefund", Some("payments:send")),
 			("Bolt12ReceiveRefund", Some("invoices:create")),
+			("Bolt12RefundCreate", Some("payments:send")),
+			("Bolt12RefundReceive", Some("invoices:create")),
 			("Bolt12CreatePayerProof", Some("messages:sign")),
 			("SpontaneousSend", Some("payments:send")),
 			("SpontaneousSendProbes", Some("payments:send")),

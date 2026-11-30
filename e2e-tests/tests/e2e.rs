@@ -1429,17 +1429,23 @@ async fn test_cli_bolt12_refund() {
 
 	let output = run_cli(
 		&server_b,
-		&["bolt12-send-refund", "5000sat", "--quantity", "1", "--payer-note", "test refund"],
+		&["bolt12-refund-create", "5000sat", "--quantity", "1", "--payer-note", "test refund"],
 	);
 	let refund_str = output["refund"].as_str().unwrap();
+	assert!(
+		output["payment_id"].as_str().map(|id| !id.is_empty()).unwrap_or(false),
+		"expected outbound refund payment_id"
+	);
 	assert!(refund_str.starts_with("lnr"), "Expected lnr prefix, got: {refund_str}");
 	let refund = Refund::from_str(refund_str).unwrap();
 	assert_eq!(refund.amount_msats(), 5_000_000);
 	assert_eq!(refund.quantity(), Some(1));
 	assert_eq!(refund.payer_note().unwrap().to_string(), "test refund");
 
-	let output = run_cli(&server_a, &["bolt12-receive-refund", refund_str]);
+	let output = run_cli(&server_a, &["bolt12-refund-receive", refund_str]);
 	let payment_hash = output["payment_hash"].as_str().unwrap();
+	let bolt12_invoice = output["bolt12_invoice"].as_str().unwrap();
+	assert_eq!(bolt12_invoice.len(), 64 * 2, "expected hex-encoded BOLT12 invoice");
 	let event_a = wait_for_event(&mut events_a, |e| matches!(e, Event::PaymentReceived(_))).await;
 	let Some(Event::PaymentReceived(payment_received)) = event_a.event else {
 		panic!("expected PaymentReceived");

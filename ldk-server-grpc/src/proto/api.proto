@@ -518,6 +518,9 @@ message Bolt12SendRefundResponse {
 
   // A BOLT12 refund that the recipient can use to request the refund payment.
   string refund = 1;
+
+  // Outbound payment identifier used to track this refund in ListPayments, if known.
+  optional string payment_id = 2;
 }
 
 // Requests payment for a BOLT12 refund from another node.
@@ -534,6 +537,12 @@ message Bolt12ReceiveRefundResponse {
 
   // The payment hash for the incoming refund payment in hex-encoded form.
   string payment_hash = 1;
+
+  // The BOLT12 invoice requested from the refund issuer (informational; payment completes via onion flow).
+  string bolt12_invoice = 2;
+
+  // Inbound payment identifier used to track this refund in ListPayments, if already registered.
+  optional string payment_id = 3;
 }
 
 // Create a BOLT 12 payer proof for a payment this node made.
@@ -1315,6 +1324,10 @@ service LightningNode {
   rpc Bolt12SendRefund(Bolt12SendRefundRequest) returns (Bolt12SendRefundResponse);
   // Request an incoming payment for a BOLT12 refund.
   rpc Bolt12ReceiveRefund(Bolt12ReceiveRefundRequest) returns (Bolt12ReceiveRefundResponse);
+  // Alias for `Bolt12SendRefund`: LNURL-withdraw style refund link the payer issues (lnr1…).
+  rpc Bolt12RefundCreate(Bolt12SendRefundRequest) returns (Bolt12SendRefundResponse);
+  // Alias for `Bolt12ReceiveRefund`: scan an lnr1 refund and request payment.
+  rpc Bolt12RefundReceive(Bolt12ReceiveRefundRequest) returns (Bolt12ReceiveRefundResponse);
   // Create a BOLT 12 payer proof for a payment this node made.
   rpc Bolt12CreatePayerProof(Bolt12CreatePayerProofRequest) returns (Bolt12CreatePayerProofResponse);
   // Send a spontaneous payment (keysend).

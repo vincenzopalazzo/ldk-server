@@ -421,7 +421,10 @@ enum Commands {
 		)]
 		max_channel_saturation_power_of_half: Option<u32>,
 	},
-	#[command(about = "Create a BOLT12 refund")]
+	#[command(
+		about = "Create a BOLT12 refund (LNURL-withdraw style lnr1 link)",
+		visible_alias = "bolt12-refund-create"
+	)]
 	Bolt12SendRefund {
 		#[arg(help = "Amount to refund, e.g. 50sat or 50000msat")]
 		amount: Amount,
@@ -453,7 +456,10 @@ enum Commands {
 		)]
 		max_channel_saturation_power_of_half: Option<u32>,
 	},
-	#[command(about = "Request payment for a BOLT12 refund")]
+	#[command(
+		about = "Scan an lnr1 refund and request payment",
+		visible_alias = "bolt12-refund-receive"
+	)]
 	Bolt12ReceiveRefund {
 		#[arg(help = "A BOLT12 refund from the node that will send the payment")]
 		refund: String,
