@@ -7,25 +7,27 @@
 // You may not use this file except in accordance with one or both of these
 // licenses.
 
-use std::io::Cursor;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::future::poll_fn;
+use std::pin::Pin;
 
-use bitcoin_hashes::hmac::{Hmac, HmacEngine};
-use bitcoin_hashes::{sha256, Hash, HashEngine};
-use hyper::body::HttpBody as _;
-use hyper::{Body as HyperBody, Client as HyperClient, Request as HyperRequest, Version};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper::body::Body as _;
 use ldk_server_grpc::api::{
 	Bolt11ClaimForIdRequest, Bolt11ClaimForIdResponse, Bolt11FailForIdRequest,
 	Bolt11FailForIdResponse, Bolt11ReceiveForHashRequest, Bolt11ReceiveForHashResponse,
-	Bolt11ReceiveRequest, Bolt11ReceiveResponse, Bolt11ReceiveVariableAmountViaJitChannelRequest,
-	Bolt11ReceiveVariableAmountViaJitChannelResponse, Bolt11ReceiveViaJitChannelRequest,
-	Bolt11ReceiveViaJitChannelResponse, Bolt11SendRequest, Bolt11SendResponse,
-	Bolt11SendUnderpayingRequest, Bolt11SendUnderpayingResponse, Bolt12CreatePayerProofRequest,
-	Bolt12CreatePayerProofResponse, Bolt12ReceiveRefundRequest, Bolt12ReceiveRefundResponse,
-	Bolt12ReceiveRequest, Bolt12ReceiveResponse, Bolt12SendRefundRequest, Bolt12SendRefundResponse,
-	Bolt12SendRequest, Bolt12SendResponse, CloseChannelRequest, CloseChannelResponse,
-	ConnectPeerRequest, ConnectPeerResponse, DecodeInvoiceRequest, DecodeInvoiceResponse,
+	Bolt11ReceiveRequest, Bolt11ReceiveResponse,
+	Bolt11ReceiveVariableAmountViaJitChannelForHashRequest,
+	Bolt11ReceiveVariableAmountViaJitChannelForHashResponse,
+	Bolt11ReceiveVariableAmountViaJitChannelRequest,
+	Bolt11ReceiveVariableAmountViaJitChannelResponse, Bolt11ReceiveViaJitChannelForHashRequest,
+	Bolt11ReceiveViaJitChannelForHashResponse, Bolt11ReceiveViaJitChannelRequest,
+	Bolt11ReceiveViaJitChannelResponse, Bolt11SendProbesRequest, Bolt11SendProbesResponse,
+	Bolt11SendRequest, Bolt11SendResponse, Bolt11SendUnderpayingRequest,
+	Bolt11SendUnderpayingResponse, Bolt12CreatePayerProofRequest, Bolt12CreatePayerProofResponse,
+	Bolt12ReceiveRefundRequest, Bolt12ReceiveRefundResponse, Bolt12ReceiveRequest,
+	Bolt12ReceiveResponse, Bolt12SendRefundRequest, Bolt12SendRefundResponse, Bolt12SendRequest,
+	Bolt12SendResponse, BumpChannelFundingFeeRequest, BumpChannelFundingFeeResponse,
+	CloseChannelRequest, CloseChannelResponse, ConnectPeerRequest, ConnectPeerResponse,
+	CreateMacaroonRequest, CreateMacaroonResponse, DecodeInvoiceRequest, DecodeInvoiceResponse,
 	DecodeOfferRequest, DecodeOfferResponse, DisconnectPeerRequest, DisconnectPeerResponse,
 	ExportPathfindingScoresRequest, ExportPathfindingScoresResponse, ForceCloseChannelRequest,
 	ForceCloseChannelResponse, GetBalancesRequest, GetBalancesResponse,
@@ -33,54 +35,58 @@ use ldk_server_grpc::api::{
 	GetForwardedPaymentDetailsRequest, GetForwardedPaymentDetailsResponse,
 	GetForwardedPaymentTrackingModeRequest, GetForwardedPaymentTrackingModeResponse,
 	GetNodeInfoRequest, GetNodeInfoResponse, GetPaymentDetailsRequest, GetPaymentDetailsResponse,
-	GraphGetChannelRequest, GraphGetChannelResponse, GraphGetNodeRequest, GraphGetNodeResponse,
-	GraphListChannelsRequest, GraphListChannelsResponse, GraphListNodesRequest,
-	GraphListNodesResponse, ListChannelForwardingStatsRequest, ListChannelForwardingStatsResponse,
-	ListChannelPairForwardingStatsRequest, ListChannelPairForwardingStatsResponse,
-	ListChannelsRequest, ListChannelsResponse, ListForwardedPaymentsRequest,
-	ListForwardedPaymentsResponse, ListPaymentsRequest, ListPaymentsResponse, ListPeersRequest,
-	ListPeersResponse, OnchainReceiveRequest, OnchainReceiveResponse, OnchainSendRequest,
-	OnchainSendResponse, OpenChannelRequest, OpenChannelResponse, SignMessageRequest,
+	GetPermissionsRequest, GetPermissionsResponse, GraphGetChannelRequest, GraphGetChannelResponse,
+	GraphGetNodeRequest, GraphGetNodeResponse, GraphListChannelsRequest, GraphListChannelsResponse,
+	GraphListNodesRequest, GraphListNodesResponse, ListChannelForwardingStatsRequest,
+	ListChannelForwardingStatsResponse, ListChannelPairForwardingStatsRequest,
+	ListChannelPairForwardingStatsResponse, ListChannelsRequest, ListChannelsResponse,
+	ListForwardedPaymentsRequest, ListForwardedPaymentsResponse, ListMacaroonsRequest,
+	ListMacaroonsResponse, ListPaymentsRequest, ListPaymentsResponse, ListPeersRequest,
+	ListPeersResponse, OnchainBumpFeeRequest, OnchainBumpFeeResponse, OnchainReceiveRequest,
+	OnchainReceiveResponse, OnchainSendRequest, OnchainSendResponse, OpenChannelRequest,
+	OpenChannelResponse, RevokeMacaroonRequest, RevokeMacaroonResponse, SignMessageRequest,
 	SignMessageResponse, SpliceInRequest, SpliceInResponse, SpliceOutRequest, SpliceOutResponse,
-	SpontaneousSendRequest, SpontaneousSendResponse, SubscribeEventsRequest, UnifiedSendRequest,
-	UnifiedSendResponse, UpdateChannelConfigRequest, UpdateChannelConfigResponse,
-	VerifySignatureRequest, VerifySignatureResponse,
+	SpontaneousSendProbesRequest, SpontaneousSendProbesResponse, SpontaneousSendRequest,
+	SpontaneousSendResponse, SubscribeEventsRequest, UnifiedSendRequest, UnifiedSendResponse,
+	UpdateChannelConfigRequest, UpdateChannelConfigResponse, VerifySignatureRequest,
+	VerifySignatureResponse,
 };
 use ldk_server_grpc::endpoints::{
 	BOLT11_CLAIM_FOR_ID_PATH, BOLT11_FAIL_FOR_ID_PATH, BOLT11_RECEIVE_FOR_HASH_PATH,
-	BOLT11_RECEIVE_PATH, BOLT11_RECEIVE_VARIABLE_AMOUNT_VIA_JIT_CHANNEL_PATH,
-	BOLT11_RECEIVE_VIA_JIT_CHANNEL_PATH, BOLT11_SEND_PATH, BOLT11_SEND_UNDERPAYING_PATH,
+	BOLT11_RECEIVE_PATH, BOLT11_RECEIVE_VARIABLE_AMOUNT_VIA_JIT_CHANNEL_FOR_HASH_PATH,
+	BOLT11_RECEIVE_VARIABLE_AMOUNT_VIA_JIT_CHANNEL_PATH,
+	BOLT11_RECEIVE_VIA_JIT_CHANNEL_FOR_HASH_PATH, BOLT11_RECEIVE_VIA_JIT_CHANNEL_PATH,
+	BOLT11_SEND_PATH, BOLT11_SEND_PROBES_PATH, BOLT11_SEND_UNDERPAYING_PATH,
 	BOLT12_CREATE_PAYER_PROOF_PATH, BOLT12_RECEIVE_PATH, BOLT12_RECEIVE_REFUND_PATH,
-	BOLT12_SEND_PATH, BOLT12_SEND_REFUND_PATH, CLOSE_CHANNEL_PATH, CONNECT_PEER_PATH,
-	DECODE_INVOICE_PATH, DECODE_OFFER_PATH, DISCONNECT_PEER_PATH, EXPORT_PATHFINDING_SCORES_PATH,
-	FORCE_CLOSE_CHANNEL_PATH, GET_BALANCES_PATH, GET_CHANNEL_FORWARDING_STATS_PATH,
-	GET_FORWARDED_PAYMENT_DETAILS_PATH, GET_FORWARDED_PAYMENT_TRACKING_MODE_PATH, GET_METRICS_PATH,
-	GET_NODE_INFO_PATH, GET_PAYMENT_DETAILS_PATH, GRAPH_GET_CHANNEL_PATH, GRAPH_GET_NODE_PATH,
+	BOLT12_SEND_PATH, BOLT12_SEND_REFUND_PATH, BUMP_CHANNEL_FUNDING_FEE_PATH, CLOSE_CHANNEL_PATH,
+	CONNECT_PEER_PATH, CREATE_MACAROON_PATH, DECODE_INVOICE_PATH, DECODE_OFFER_PATH,
+	DISCONNECT_PEER_PATH, EXPORT_PATHFINDING_SCORES_PATH, FORCE_CLOSE_CHANNEL_PATH,
+	GET_BALANCES_PATH, GET_CHANNEL_FORWARDING_STATS_PATH, GET_FORWARDED_PAYMENT_DETAILS_PATH,
+	GET_FORWARDED_PAYMENT_TRACKING_MODE_PATH, GET_METRICS_PATH, GET_NODE_INFO_PATH,
+	GET_PAYMENT_DETAILS_PATH, GET_PERMISSIONS_PATH, GRAPH_GET_CHANNEL_PATH, GRAPH_GET_NODE_PATH,
 	GRAPH_LIST_CHANNELS_PATH, GRAPH_LIST_NODES_PATH, GRPC_SERVICE_PREFIX, LIST_CHANNELS_PATH,
 	LIST_CHANNEL_FORWARDING_STATS_PATH, LIST_CHANNEL_PAIR_FORWARDING_STATS_PATH,
-	LIST_FORWARDED_PAYMENTS_PATH, LIST_PAYMENTS_PATH, LIST_PEERS_PATH, ONCHAIN_RECEIVE_PATH,
-	ONCHAIN_SEND_PATH, OPEN_CHANNEL_PATH, SIGN_MESSAGE_PATH, SPLICE_IN_PATH, SPLICE_OUT_PATH,
-	SPONTANEOUS_SEND_PATH, SUBSCRIBE_EVENTS_PATH, UNIFIED_SEND_PATH, UPDATE_CHANNEL_CONFIG_PATH,
-	VERIFY_SIGNATURE_PATH,
+	LIST_FORWARDED_PAYMENTS_PATH, LIST_MACAROONS_PATH, LIST_PAYMENTS_PATH, LIST_PEERS_PATH,
+	ONCHAIN_BUMP_FEE_PATH, ONCHAIN_RECEIVE_PATH, ONCHAIN_SEND_PATH, OPEN_CHANNEL_PATH,
+	REVOKE_MACAROON_PATH, SIGN_MESSAGE_PATH, SPLICE_IN_PATH, SPLICE_OUT_PATH,
+	SPONTANEOUS_SEND_PATH, SPONTANEOUS_SEND_PROBES_PATH, SUBSCRIBE_EVENTS_PATH, UNIFIED_SEND_PATH,
+	UPDATE_CHANNEL_CONFIG_PATH, VERIFY_SIGNATURE_PATH,
 };
 use ldk_server_grpc::events::EventEnvelope;
 use ldk_server_grpc::grpc::{
 	decode_grpc_body, encode_grpc_frame, percent_decode, GRPC_STATUS_FAILED_PRECONDITION,
 	GRPC_STATUS_INTERNAL, GRPC_STATUS_INVALID_ARGUMENT, GRPC_STATUS_OK,
-	GRPC_STATUS_UNAUTHENTICATED, GRPC_STATUS_UNAVAILABLE,
+	GRPC_STATUS_PERMISSION_DENIED, GRPC_STATUS_UNAUTHENTICATED, GRPC_STATUS_UNAVAILABLE,
 };
 use prost::Message;
 use reqwest::header::HeaderMap;
-use reqwest::{Certificate, Client};
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pemfile::certs;
+use reqwest::{Body, Certificate, Client};
 
 use crate::error::LdkServerError;
 use crate::error::LdkServerErrorCode::{
-	AuthError, InternalError, InternalServerError, InvalidRequestError, LightningError,
+	AuthError, AuthorizationError, InternalError, InternalServerError, InvalidRequestError,
+	LightningError,
 };
-
-type StreamingClient = HyperClient<HttpsConnector<hyper::client::HttpConnector>, HyperBody>;
 
 const GRPC_FRAME_HEADER_LEN: usize = 5;
 
@@ -101,45 +107,35 @@ const MAX_GRPC_STREAM_MESSAGE_LEN: usize = 4 * 1024 * 1024;
 pub struct LdkServerClient {
 	base_url: String,
 	client: Client,
-	streaming_client: StreamingClient,
-	api_key: String,
+	macaroon: String,
 }
 
 impl LdkServerClient {
 	/// Constructs a [`LdkServerClient`] using `base_url` as the ldk-server endpoint.
 	///
 	/// `base_url` should not include the scheme, e.g., `localhost:3000`.
-	/// `api_key` is used for HMAC-based authentication.
+	/// Pass a private hex-encoded v2 `macaroon`. The client sends a copy tied to each
+	/// request's method, body, and time.
 	/// `server_cert_pem` is the server's TLS certificate in PEM format. This can be
 	/// found at `<server_storage_dir>/tls.crt` after the server starts.
-	pub fn new(base_url: String, api_key: String, server_cert_pem: &[u8]) -> Result<Self, String> {
-		let cert = Certificate::from_pem(server_cert_pem)
+	pub fn new(base_url: String, macaroon: String, server_cert_pem: &[u8]) -> Result<Self, String> {
+		crate::macaroon::parse_reusable_macaroon(&macaroon)?;
+		let certs = Certificate::from_pem_bundle(server_cert_pem)
 			.map_err(|e| format!("Failed to parse server certificate: {e}"))?;
-		let streaming_client = build_streaming_client(server_cert_pem)?;
+		if certs.is_empty() {
+			return Err(
+				"Failed to parse server certificate: no certificates found in PEM".to_string()
+			);
+		}
 
-		let client = Client::builder()
-			.add_root_certificate(cert)
-			.build()
-			.map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+		// reqwest is built without bundled roots, so only the server's certificate is trusted.
+		let mut builder = Client::builder().https_only(true).http2_prior_knowledge();
+		for cert in certs {
+			builder = builder.add_root_certificate(cert);
+		}
+		let client = builder.build().map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-		Ok(Self { base_url, client, streaming_client, api_key })
-	}
-
-	/// Computes the HMAC-SHA256 authentication header value.
-	/// Format: "HMAC <timestamp>:<hmac_hex>"
-	/// The signature covers the timestamp and raw gRPC request body bytes.
-	fn compute_auth_header(&self, body: &[u8]) -> String {
-		let timestamp = SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.expect("System time should be after Unix epoch")
-			.as_secs();
-
-		let mut hmac_engine: HmacEngine<sha256::Hash> = HmacEngine::new(self.api_key.as_bytes());
-		hmac_engine.input(&timestamp.to_be_bytes());
-		hmac_engine.input(body);
-		let hmac_result = Hmac::<sha256::Hash>::from_engine(hmac_engine);
-
-		format!("HMAC {}:{}", timestamp, hmac_result)
+		Ok(Self { base_url, client, macaroon })
 	}
 
 	/// Retrieve the latest node info like `node_id`, `current_best_block` etc.
@@ -204,6 +200,15 @@ impl LdkServerClient {
 		self.grpc_unary(&request, ONCHAIN_SEND_PATH).await
 	}
 
+	/// Replace an unconfirmed outbound on-chain payment using RBF.
+	/// The payment ID is 32 bytes encoded as hex. The optional absolute rate is in sat/vB.
+	/// Funding payments are not eligible. Returns the replacement transaction ID.
+	pub async fn onchain_bump_fee(
+		&self, request: OnchainBumpFeeRequest,
+	) -> Result<OnchainBumpFeeResponse, LdkServerError> {
+		self.grpc_unary(&request, ONCHAIN_BUMP_FEE_PATH).await
+	}
+
 	/// Retrieve a new BOLT11 payable invoice.
 	pub async fn bolt11_receive(
 		&self, request: Bolt11ReceiveRequest,
@@ -246,11 +251,33 @@ impl LdkServerClient {
 		self.grpc_unary(&request, BOLT11_RECEIVE_VARIABLE_AMOUNT_VIA_JIT_CHANNEL_PATH).await
 	}
 
+	/// Retrieve a new fixed-amount BOLT11 invoice for receiving via an LSPS2 JIT channel for a given payment hash.
+	pub async fn bolt11_receive_via_jit_channel_for_hash(
+		&self, request: Bolt11ReceiveViaJitChannelForHashRequest,
+	) -> Result<Bolt11ReceiveViaJitChannelForHashResponse, LdkServerError> {
+		self.grpc_unary(&request, BOLT11_RECEIVE_VIA_JIT_CHANNEL_FOR_HASH_PATH).await
+	}
+
+	/// Retrieve a new variable-amount BOLT11 invoice for receiving via an LSPS2 JIT channel for a given payment hash.
+	pub async fn bolt11_receive_variable_amount_via_jit_channel_for_hash(
+		&self, request: Bolt11ReceiveVariableAmountViaJitChannelForHashRequest,
+	) -> Result<Bolt11ReceiveVariableAmountViaJitChannelForHashResponse, LdkServerError> {
+		self.grpc_unary(&request, BOLT11_RECEIVE_VARIABLE_AMOUNT_VIA_JIT_CHANNEL_FOR_HASH_PATH)
+			.await
+	}
+
 	/// Send a payment for a BOLT11 invoice.
 	pub async fn bolt11_send(
 		&self, request: Bolt11SendRequest,
 	) -> Result<Bolt11SendResponse, LdkServerError> {
 		self.grpc_unary(&request, BOLT11_SEND_PATH).await
+	}
+
+	/// Send temporary preflight HTLC probes for a BOLT11 invoice to train the scorer.
+	pub async fn bolt11_send_probes(
+		&self, request: Bolt11SendProbesRequest,
+	) -> Result<Bolt11SendProbesResponse, LdkServerError> {
+		self.grpc_unary(&request, BOLT11_SEND_PROBES_PATH).await
 	}
 
 	/// Send part of the amount for a fixed-amount BOLT11 invoice.
@@ -318,6 +345,15 @@ impl LdkServerClient {
 		&self, request: SpliceOutRequest,
 	) -> Result<SpliceOutResponse, LdkServerError> {
 		self.grpc_unary(&request, SPLICE_OUT_PATH).await
+	}
+
+	/// Initiate a fee bump for a pending splice, preserving its amount and destination.
+	/// This does not support general channel-opening fee bumping or a caller-selected fee rate.
+	/// Returns an error if the channel has no pending splice.
+	pub async fn bump_channel_funding_fee(
+		&self, request: BumpChannelFundingFeeRequest,
+	) -> Result<BumpChannelFundingFeeResponse, LdkServerError> {
+		self.grpc_unary(&request, BUMP_CHANNEL_FUNDING_FEE_PATH).await
 	}
 
 	/// Closes the channel specified by given request.
@@ -432,6 +468,13 @@ impl LdkServerClient {
 		self.grpc_unary(&request, SPONTANEOUS_SEND_PATH).await
 	}
 
+	/// Send temporary preflight HTLC probes for a spontaneous payment to train the scorer.
+	pub async fn spontaneous_send_probes(
+		&self, request: SpontaneousSendProbesRequest,
+	) -> Result<SpontaneousSendProbesResponse, LdkServerError> {
+		self.grpc_unary(&request, SPONTANEOUS_SEND_PROBES_PATH).await
+	}
+
 	/// Send a payment given a BIP 21 URI or BIP 353 Human-Readable Name.
 	pub async fn unified_send(
 		&self, request: UnifiedSendRequest,
@@ -502,11 +545,44 @@ impl LdkServerClient {
 		self.grpc_unary(&request, GRAPH_GET_NODE_PATH).await
 	}
 
+	/// Create a macaroon with the specified permissions.
+	pub async fn create_macaroon(
+		&self, request: CreateMacaroonRequest,
+	) -> Result<CreateMacaroonResponse, LdkServerError> {
+		self.grpc_unary(&request, CREATE_MACAROON_PATH).await
+	}
+
+	/// List macaroons without returning their secrets.
+	pub async fn list_macaroons(
+		&self, request: ListMacaroonsRequest,
+	) -> Result<ListMacaroonsResponse, LdkServerError> {
+		self.grpc_unary(&request, LIST_MACAROONS_PATH).await
+	}
+
+	/// Revoke a macaroon by ID.
+	pub async fn revoke_macaroon(
+		&self, request: RevokeMacaroonRequest,
+	) -> Result<RevokeMacaroonResponse, LdkServerError> {
+		self.grpc_unary(&request, REVOKE_MACAROON_PATH).await
+	}
+
+	/// Show the calling macaroon's ID, name, permissions, and caveats.
+	pub async fn get_permissions(
+		&self, request: GetPermissionsRequest,
+	) -> Result<GetPermissionsResponse, LdkServerError> {
+		self.grpc_unary(&request, GET_PERMISSIONS_PATH).await
+	}
+
 	/// Subscribe to a stream of server events via server-streaming gRPC.
 	///
 	/// Returns an [`EventStream`] that yields [`EventEnvelope`] messages as they arrive.
 	pub async fn subscribe_events(&self) -> Result<EventStream, LdkServerError> {
 		self.grpc_server_streaming(&SubscribeEventsRequest {}, SUBSCRIBE_EVENTS_PATH).await
+	}
+
+	fn request_macaroon(&self, method: &str, body: &[u8]) -> Result<String, LdkServerError> {
+		crate::macaroon::bind_macaroon_to_request(&self.macaroon, method, body)
+			.map_err(|message| LdkServerError::new(InternalError, message))
 	}
 
 	/// Send a unary gRPC request and decode the response.
@@ -517,7 +593,7 @@ impl LdkServerClient {
 		let content_length = grpc_body.len().to_string();
 
 		let url = format!("https://{}{}{}", self.base_url, GRPC_SERVICE_PREFIX, method);
-		let auth_header = self.compute_auth_header(&grpc_body);
+		let auth_header = self.request_macaroon(method, &grpc_body)?;
 
 		let response = self
 			.client
@@ -525,7 +601,7 @@ impl LdkServerClient {
 			.header("content-type", "application/grpc+proto")
 			.header("content-length", content_length)
 			.header("te", "trailers")
-			.header("x-auth", auth_header)
+			.header("macaroon", auth_header)
 			.body(grpc_body)
 			.send()
 			.await
@@ -559,34 +635,28 @@ impl LdkServerClient {
 		let content_length = grpc_body.len().to_string();
 
 		let url = format!("https://{}{}{}", self.base_url, GRPC_SERVICE_PREFIX, method);
-		let auth_header = self.compute_auth_header(&grpc_body);
+		let auth_header = self.request_macaroon(method, &grpc_body)?;
 
 		let response = self
-			.streaming_client
-			.request(
-				HyperRequest::post(&url)
-					.version(Version::HTTP_2)
-					.header("content-type", "application/grpc+proto")
-					.header("content-length", content_length)
-					.header("te", "trailers")
-					.header("x-auth", auth_header)
-					.body(HyperBody::from(grpc_body))
-					.map_err(|e| {
-						LdkServerError::new(
-							InternalError,
-							format!("Failed to build gRPC request: {e}"),
-						)
-					})?,
-			)
+			.client
+			.post(&url)
+			.header("content-type", "application/grpc+proto")
+			.header("content-length", content_length)
+			.header("te", "trailers")
+			.header("macaroon", auth_header)
+			.body(grpc_body)
+			.send()
 			.await
 			.map_err(|e| {
 				LdkServerError::new(InternalError, format!("gRPC request failed: {}", e))
 			})?;
 
-		let (parts, body) = response.into_parts();
-		if let Some(error) = grpc_error_from_headers(&parts.headers) {
+		if let Some(error) = grpc_error_from_headers(response.headers()) {
 			return Err(error);
 		}
+
+		// Convert into an `http::Response` so the body exposes trailer frames.
+		let body = hyper::Response::<Body>::from(response).into_body();
 
 		Ok(GrpcStream {
 			body,
@@ -647,6 +717,7 @@ fn grpc_code_to_error(code: u32, message: String) -> LdkServerError {
 				format!("gRPC stream became unavailable: {message}")
 			},
 		),
+		GRPC_STATUS_PERMISSION_DENIED => LdkServerError::new(AuthorizationError, message),
 		GRPC_STATUS_UNAUTHENTICATED => LdkServerError::new(AuthError, message),
 		_ => LdkServerError::new(
 			InternalError,
@@ -677,7 +748,7 @@ fn grpc_error_from_headers(headers: &HeaderMap) -> Option<LdkServerError> {
 ///
 /// Call [`next_message`](GrpcStream::next_message) to receive the next message from the server.
 pub struct GrpcStream<M: Message + Default> {
-	body: hyper::Body,
+	body: Body,
 	buf: Vec<u8>,
 	trailers_checked: bool,
 	_marker: std::marker::PhantomData<M>,
@@ -734,9 +805,17 @@ impl<M: Message + Default> GrpcStream<M> {
 				}
 			}
 
-			// Need more data — read the next chunk from the response body
-			match self.body.data().await {
-				Some(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
+			// Need more data — read the next frame from the response body
+			match poll_fn(|cx| Pin::new(&mut self.body).poll_frame(cx)).await {
+				Some(Ok(frame)) => match frame.into_data() {
+					Ok(chunk) => self.buf.extend_from_slice(&chunk),
+					Err(frame) => {
+						if let Ok(trailers) = frame.into_trailers() {
+							self.trailers_checked = true;
+							return self.finish_stream(Some(&trailers));
+						}
+					},
+				},
 				Some(Err(e)) => {
 					return Some(Err(LdkServerError::new(
 						InternalError,
@@ -748,26 +827,15 @@ impl<M: Message + Default> GrpcStream<M> {
 						return None;
 					}
 					self.trailers_checked = true;
-					return self.finish_stream().await;
+					return self.finish_stream(None);
 				},
 			}
 		}
 	}
 
-	async fn finish_stream(&mut self) -> Option<Result<M, LdkServerError>> {
-		match self.body.trailers().await {
-			Ok(Some(trailers)) => {
-				if let Some(error) = grpc_error_from_headers(&trailers) {
-					return Some(Err(error));
-				}
-			},
-			Ok(None) => {},
-			Err(e) => {
-				return Some(Err(LdkServerError::new(
-					InternalError,
-					format!("Failed to read gRPC stream trailers: {}", e),
-				)));
-			},
+	fn finish_stream(&self, trailers: Option<&HeaderMap>) -> Option<Result<M, LdkServerError>> {
+		if let Some(error) = trailers.and_then(grpc_error_from_headers) {
+			return Some(Err(error));
 		}
 
 		if self.buf.is_empty() {
@@ -781,39 +849,38 @@ impl<M: Message + Default> GrpcStream<M> {
 	}
 }
 
-fn build_streaming_client(server_cert_pem: &[u8]) -> Result<StreamingClient, String> {
-	let mut pem_reader = Cursor::new(server_cert_pem);
-	let certs =
-		certs(&mut pem_reader).map_err(|e| format!("Failed to parse server certificate: {e}"))?;
-	if certs.is_empty() {
-		return Err("Failed to parse server certificate: no certificates found in PEM".to_string());
-	}
-
-	let mut roots = RootCertStore::empty();
-	let (added, _ignored) = roots.add_parsable_certificates(&certs);
-	if added == 0 {
-		return Err("Failed to build streaming client: certificate was not accepted".to_string());
-	}
-
-	let tls_config = ClientConfig::builder()
-		.with_safe_defaults()
-		.with_root_certificates(roots)
-		.with_no_client_auth();
-	let connector = HttpsConnectorBuilder::new()
-		.with_tls_config(tls_config)
-		.https_only()
-		.enable_http2()
-		.build();
-
-	Ok(HyperClient::builder().http2_only(true).build(connector))
-}
-
 #[cfg(test)]
 mod tests {
-	use hyper::Body;
+	use std::collections::VecDeque;
+	use std::convert::Infallible;
+	use std::task::{Context, Poll};
+
+	use hyper::body::Frame;
 	use reqwest::header::HeaderValue;
 
 	use super::*;
+
+	struct FramesBody(VecDeque<Frame<&'static [u8]>>);
+
+	impl hyper::body::Body for FramesBody {
+		type Data = &'static [u8];
+		type Error = Infallible;
+
+		fn poll_frame(
+			mut self: Pin<&mut Self>, _cx: &mut Context<'_>,
+		) -> Poll<Option<Result<Frame<&'static [u8]>, Infallible>>> {
+			Poll::Ready(self.0.pop_front().map(Ok))
+		}
+	}
+
+	fn event_stream(frames: Vec<Frame<&'static [u8]>>) -> EventStream {
+		GrpcStream {
+			body: Body::wrap(FramesBody(frames.into())),
+			buf: Vec::new(),
+			trailers_checked: false,
+			_marker: std::marker::PhantomData,
+		}
+	}
 
 	#[test]
 	fn test_grpc_error_from_headers_ignores_ok_status() {
@@ -861,19 +928,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_event_stream_surfaces_terminal_grpc_status() {
-		let (mut sender, body) = Body::channel();
 		let mut trailers = HeaderMap::new();
 		trailers.insert("grpc-status", HeaderValue::from_static("14"));
 		trailers.insert("grpc-message", HeaderValue::from_static("server%20restarting"));
-		sender.send_trailers(trailers).await.unwrap();
-		drop(sender);
-
-		let mut stream: EventStream = GrpcStream {
-			body,
-			buf: Vec::new(),
-			trailers_checked: false,
-			_marker: std::marker::PhantomData,
-		};
+		let mut stream = event_stream(vec![Frame::trailers(trailers)]);
 
 		let result = stream.next_message().await.unwrap().unwrap_err();
 		assert_eq!(result.error_code, InternalError);
@@ -883,16 +941,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_event_stream_rejects_oversized_frame_header() {
-		let (mut sender, body) = Body::channel();
-		sender.send_data(vec![0u8, 0xff, 0xff, 0xff, 0xff].into()).await.unwrap();
-		drop(sender);
-
-		let mut stream: EventStream = GrpcStream {
-			body,
-			buf: Vec::new(),
-			trailers_checked: false,
-			_marker: std::marker::PhantomData,
-		};
+		let mut stream = event_stream(vec![Frame::data(&[0u8, 0xff, 0xff, 0xff, 0xff])]);
 
 		let result = stream.next_message().await.unwrap().unwrap_err();
 		assert_eq!(result.error_code, InternalError);
@@ -907,20 +956,38 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_event_stream_rejects_compressed_frame() {
-		let (mut sender, body) = Body::channel();
-		sender.send_data(vec![1u8, 0, 0, 0, 0].into()).await.unwrap();
-		drop(sender);
-
-		let mut stream: EventStream = GrpcStream {
-			body,
-			buf: Vec::new(),
-			trailers_checked: false,
-			_marker: std::marker::PhantomData,
-		};
+		let mut stream = event_stream(vec![Frame::data(&[1u8, 0, 0, 0, 0])]);
 
 		let result = stream.next_message().await.unwrap().unwrap_err();
 		assert_eq!(result.error_code, InternalError);
 		assert_eq!(result.message, "gRPC stream compression is not supported");
+	}
+
+	#[tokio::test]
+	async fn test_event_stream_ends_after_ok_trailers() {
+		let mut trailers = HeaderMap::new();
+		trailers.insert("grpc-status", HeaderValue::from_static("0"));
+		let mut stream = event_stream(vec![
+			// An uncompressed gRPC frame carrying an empty `EventEnvelope`.
+			Frame::data(&[0, 0, 0, 0, 0]),
+			Frame::trailers(trailers),
+		]);
+
+		assert_eq!(stream.next_message().await.unwrap().unwrap(), EventEnvelope::default());
+		assert!(stream.next_message().await.is_none());
+	}
+
+	#[tokio::test]
+	async fn test_event_stream_rejects_incomplete_frame_before_trailers() {
+		let mut trailers = HeaderMap::new();
+		trailers.insert("grpc-status", HeaderValue::from_static("0"));
+		let mut stream =
+			event_stream(vec![Frame::data(&[0u8, 0, 0, 0, 2, 0]), Frame::trailers(trailers)]);
+
+		let result = stream.next_message().await.unwrap().unwrap_err();
+		assert_eq!(result.error_code, InternalError);
+		assert_eq!(result.message, "gRPC stream ended with an incomplete frame");
+		assert!(stream.next_message().await.is_none());
 	}
 
 	#[test]
@@ -928,6 +995,7 @@ mod tests {
 		let cases = [
 			(GRPC_STATUS_INVALID_ARGUMENT, InvalidRequestError, "msg"),
 			(GRPC_STATUS_UNAUTHENTICATED, AuthError, "msg"),
+			(GRPC_STATUS_PERMISSION_DENIED, AuthorizationError, "msg"),
 			(GRPC_STATUS_FAILED_PRECONDITION, LightningError, "msg"),
 			(GRPC_STATUS_INTERNAL, InternalServerError, "msg"),
 		];

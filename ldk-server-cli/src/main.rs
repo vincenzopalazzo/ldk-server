@@ -10,48 +10,61 @@
 use std::fmt::Write;
 use std::path::PathBuf;
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use hex_conservative::{DisplayHex, FromHex};
 use ldk_server_client::client::LdkServerClient;
 use ldk_server_client::config::{
-	get_default_config_path, load_config, read_tls_certificate, resolve_api_key, resolve_base_url,
-	resolve_cert_path, DEFAULT_GRPC_SERVICE_ADDRESS,
+	get_default_config_path, load_config, read_tls_certificate, resolve_base_url,
+	resolve_cert_path, resolve_macaroon, resolve_macaroon_path, Config,
+	DEFAULT_GRPC_SERVICE_ADDRESS,
 };
 use ldk_server_client::error::LdkServerError;
 use ldk_server_client::error::LdkServerErrorCode::{
-	AuthError, InternalError, InternalServerError, InvalidRequestError, LightningError,
+	AuthError, AuthorizationError, InternalError, InternalServerError, InvalidRequestError,
+	LightningError,
 };
 use ldk_server_client::ldk_server_grpc::api::{
 	onchain_send_request, open_channel_request, splice_in_request, AllFunds,
 	Bolt11ClaimForIdRequest, Bolt11ClaimForIdResponse, Bolt11FailForIdRequest,
 	Bolt11FailForIdResponse, Bolt11ReceiveForHashRequest, Bolt11ReceiveForHashResponse,
-	Bolt11ReceiveRequest, Bolt11ReceiveResponse, Bolt11ReceiveVariableAmountViaJitChannelRequest,
-	Bolt11ReceiveVariableAmountViaJitChannelResponse, Bolt11ReceiveViaJitChannelRequest,
-	Bolt11ReceiveViaJitChannelResponse, Bolt11SendRequest, Bolt11SendResponse,
-	Bolt11SendUnderpayingRequest, Bolt11SendUnderpayingResponse, Bolt12CreatePayerProofRequest,
-	Bolt12CreatePayerProofResponse, Bolt12ReceiveRefundRequest, Bolt12ReceiveRefundResponse,
-	Bolt12ReceiveRequest, Bolt12ReceiveResponse, Bolt12SendRefundRequest, Bolt12SendRefundResponse,
-	Bolt12SendRequest, Bolt12SendResponse, CloseChannelRequest, CloseChannelResponse,
-	ConnectPeerRequest, ConnectPeerResponse, DecodeInvoiceRequest, DecodeInvoiceResponse,
+	Bolt11ReceiveRequest, Bolt11ReceiveResponse,
+	Bolt11ReceiveVariableAmountViaJitChannelForHashRequest,
+	Bolt11ReceiveVariableAmountViaJitChannelForHashResponse,
+	Bolt11ReceiveVariableAmountViaJitChannelRequest,
+	Bolt11ReceiveVariableAmountViaJitChannelResponse, Bolt11ReceiveViaJitChannelForHashRequest,
+	Bolt11ReceiveViaJitChannelForHashResponse, Bolt11ReceiveViaJitChannelRequest,
+	Bolt11ReceiveViaJitChannelResponse, Bolt11SendProbesRequest, Bolt11SendProbesResponse,
+	Bolt11SendRequest, Bolt11SendResponse, Bolt11SendUnderpayingRequest,
+	Bolt11SendUnderpayingResponse, Bolt12CreatePayerProofRequest, Bolt12CreatePayerProofResponse,
+	Bolt12ReceiveRefundRequest, Bolt12ReceiveRefundResponse, Bolt12ReceiveRequest,
+	Bolt12ReceiveResponse, Bolt12SendRefundRequest, Bolt12SendRefundResponse, Bolt12SendRequest,
+	Bolt12SendResponse, BumpChannelFundingFeeRequest, BumpChannelFundingFeeResponse,
+	CloseChannelRequest, CloseChannelResponse, ConnectPeerRequest, ConnectPeerResponse,
+	CreateMacaroonRequest, CreateMacaroonResponse, DecodeInvoiceRequest, DecodeInvoiceResponse,
 	DecodeOfferRequest, DecodeOfferResponse, DisconnectPeerRequest, DisconnectPeerResponse,
 	ExportPathfindingScoresRequest, ForceCloseChannelRequest, ForceCloseChannelResponse,
 	GetBalancesRequest, GetBalancesResponse, GetChannelForwardingStatsRequest,
 	GetChannelForwardingStatsResponse, GetForwardedPaymentDetailsRequest,
 	GetForwardedPaymentDetailsResponse, GetForwardedPaymentTrackingModeRequest,
 	GetForwardedPaymentTrackingModeResponse, GetNodeInfoRequest, GetNodeInfoResponse,
-	GetPaymentDetailsRequest, GetPaymentDetailsResponse, GraphGetChannelRequest,
-	GraphGetChannelResponse, GraphGetNodeRequest, GraphGetNodeResponse, GraphListChannelsRequest,
-	GraphListChannelsResponse, GraphListNodesRequest, GraphListNodesResponse,
-	ListChannelForwardingStatsRequest, ListChannelPairForwardingStatsRequest, ListChannelsRequest,
-	ListChannelsResponse, ListForwardedPaymentsRequest, ListPaymentsRequest, ListPeersRequest,
-	ListPeersResponse, OnchainReceiveRequest, OnchainReceiveResponse, OnchainSendRequest,
-	OnchainSendResponse, OpenChannelRequest, OpenChannelResponse, SignMessageRequest,
-	SignMessageResponse, SpliceInRequest, SpliceInResponse, SpliceOutRequest, SpliceOutResponse,
+	GetPaymentDetailsRequest, GetPaymentDetailsResponse, GetPermissionsRequest,
+	GetPermissionsResponse, GraphGetChannelRequest, GraphGetChannelResponse, GraphGetNodeRequest,
+	GraphGetNodeResponse, GraphListChannelsRequest, GraphListChannelsResponse,
+	GraphListNodesRequest, GraphListNodesResponse, ListChannelForwardingStatsRequest,
+	ListChannelPairForwardingStatsRequest, ListChannelsRequest, ListChannelsResponse,
+	ListForwardedPaymentsRequest, ListMacaroonsRequest, ListMacaroonsResponse, ListPaymentsRequest,
+	ListPeersRequest, ListPeersResponse, OnchainBumpFeeRequest, OnchainBumpFeeResponse,
+	OnchainReceiveRequest, OnchainReceiveResponse, OnchainSendRequest, OnchainSendResponse,
+	OpenChannelRequest, OpenChannelResponse, RevokeMacaroonRequest, RevokeMacaroonResponse,
+	SignMessageRequest, SignMessageResponse, SpliceInRequest, SpliceInResponse, SpliceOutRequest,
+	SpliceOutResponse, SpontaneousSendProbesRequest, SpontaneousSendProbesResponse,
 	SpontaneousSendRequest, SpontaneousSendResponse, UnifiedSendRequest, UnifiedSendResponse,
 	UpdateChannelConfigRequest, UpdateChannelConfigResponse, VerifySignatureRequest,
 	VerifySignatureResponse,
 };
+use ldk_server_client::ldk_server_grpc::permissions::MacaroonPreset;
 use ldk_server_client::ldk_server_grpc::types::{
 	bolt11_invoice_description, Bolt11InvoiceDescription, ChannelConfig, CustomTlvRecord,
 	PayerProofOptions, RouteParametersConfig,
@@ -67,6 +80,9 @@ use types::{
 	CliPaginatedResponse, Preimage,
 };
 
+mod event_wait;
+mod open_channel_wait;
+mod pay_wait;
 mod types;
 
 const FULL_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")");
@@ -96,8 +112,8 @@ struct Cli {
 	)]
 	base_url: Option<String>,
 
-	#[arg(short, long, help = format!("API key for authentication. Defaults by reading {DEFAULT_DIR}/[network]/api_key"))]
-	api_key: Option<String>,
+	#[arg(short, long, help = format!("Hex macaroon. Defaults to the token in {DEFAULT_DIR}/[network]/macaroons/admin.macaroon"))]
+	macaroon: Option<String>,
 
 	#[arg(short, long, help = format!("Path to the server's TLS certificate file (PEM format). Defaults to {DEFAULT_DIR}/tls.crt"))]
 	tls_cert: Option<String>,
@@ -128,6 +144,18 @@ enum Commands {
 		#[arg(
 			long,
 			help = "Fee rate in satoshis per virtual byte. If not set, a reasonable estimate will be used"
+		)]
+		fee_rate_sat_per_vb: Option<u64>,
+	},
+	#[command(about = "Replace an unconfirmed outbound on-chain payment using RBF")]
+	OnchainBumpFee {
+		#[arg(
+			help = "Payment ID from list-payments: 32 bytes encoded as hex, not the transaction ID"
+		)]
+		payment_id: String,
+		#[arg(
+			long,
+			help = "Absolute fee rate in sat/vB, not an increment. Must be positive and high enough for RBF. If omitted, LDK Node selects the rate"
 		)]
 		fee_rate_sat_per_vb: Option<u64>,
 	},
@@ -220,6 +248,47 @@ enum Commands {
 		#[arg(long, help = "Maximum proportional fee the LSP may deduct in ppm-msat")]
 		max_proportional_lsp_fee_limit_ppm_msat: Option<u64>,
 	},
+	#[command(
+		about = "Create a fixed-amount BOLT11 invoice to receive via an LSPS2 JIT channel for a given payment hash (manual claim required)"
+	)]
+	Bolt11ReceiveViaJitChannelForHash {
+		#[arg(help = "The hex-encoded 32-byte payment hash")]
+		payment_hash: String,
+		#[arg(help = "Amount to request, e.g. 50sat or 50000msat")]
+		amount: Amount,
+		#[arg(short, long, help = "Description to attach along with the invoice")]
+		description: Option<String>,
+		#[arg(
+			long,
+			help = "SHA-256 hash of the description (hex). Use instead of description for longer text"
+		)]
+		description_hash: Option<String>,
+		#[arg(short, long, help = "Invoice expiry time in seconds (default: 86400)")]
+		expiry_secs: Option<u32>,
+		#[arg(
+			long,
+			help = "Maximum total fee an LSP may deduct for opening the JIT channel, e.g. 50sat or 50000msat"
+		)]
+		max_total_lsp_fee_limit: Option<Amount>,
+	},
+	#[command(
+		about = "Create a variable-amount BOLT11 invoice to receive via an LSPS2 JIT channel for a given payment hash (manual claim required)"
+	)]
+	Bolt11ReceiveVariableAmountViaJitChannelForHash {
+		#[arg(help = "The hex-encoded 32-byte payment hash")]
+		payment_hash: String,
+		#[arg(short, long, help = "Description to attach along with the invoice")]
+		description: Option<String>,
+		#[arg(
+			long,
+			help = "SHA-256 hash of the description (hex). Use instead of description for longer text"
+		)]
+		description_hash: Option<String>,
+		#[arg(short, long, help = "Invoice expiry time in seconds (default: 86400)")]
+		expiry_secs: Option<u32>,
+		#[arg(long, help = "Maximum proportional fee the LSP may deduct in ppm-msat")]
+		max_proportional_lsp_fee_limit_ppm_msat: Option<u64>,
+	},
 	#[command(about = "Pay a BOLT11 invoice")]
 	Bolt11Send {
 		#[arg(help = "A BOLT11 invoice for a payment within the Lightning Network")]
@@ -244,6 +313,21 @@ enum Commands {
 			long,
 			help = "Maximum share of a channel's total capacity to send over a channel, as a power of 1/2 (default: 2)"
 		)]
+		max_channel_saturation_power_of_half: Option<u32>,
+	},
+	#[command(about = "Send temporary preflight HTLC probes for a BOLT11 invoice")]
+	Bolt11SendProbes {
+		#[arg(help = "A BOLT11 invoice to probe routes for")]
+		invoice: String,
+		#[arg(help = "Intended amount for a variable-amount invoice, e.g. 50sat")]
+		amount: Option<Amount>,
+		#[arg(long, help = "Maximum total routing fee, e.g. 50sat or 50000msat")]
+		max_total_routing_fee: Option<Amount>,
+		#[arg(long, help = "Maximum total CLTV delta for the route")]
+		max_total_cltv_expiry_delta: Option<u32>,
+		#[arg(long, help = "Maximum number of paths that may be probed")]
+		max_path_count: Option<u32>,
+		#[arg(long, help = "Maximum channel saturation power of one half")]
 		max_channel_saturation_power_of_half: Option<u32>,
 	},
 	#[command(
@@ -274,17 +358,33 @@ enum Commands {
 		)]
 		max_channel_saturation_power_of_half: Option<u32>,
 	},
-	#[command(about = "Return a BOLT12 offer for receiving payments")]
+	#[command(
+		about = "Create a reusable BOLT12 offer for receiving payments",
+		long_about = "Create a reusable BOLT12 offer for receiving payments.\n\n\
+			A BOLT12 offer can be paid any number of times, by any number of payers, until it \
+			expires. Without --expiry-secs the offer never expires, so it can be shared publicly \
+			(e.g. for donations or a static payment code). Omit the amount to let each payer \
+			choose how much to send."
+	)]
 	Bolt12Receive {
-		#[arg(help = "Description to attach along with the offer")]
-		description: String,
 		#[arg(
-			help = "Amount to request, e.g. 50sat or 50000msat. If unset, a variable-amount offer is returned"
+			help = "Amount to request per item, e.g. 50sat or 50000msat. If unset, a variable-amount offer is returned"
 		)]
 		amount: Option<Amount>,
-		#[arg(long, help = "Offer expiry time in seconds")]
+		#[arg(short, long, help = "Description to attach along with the offer")]
+		description: Option<String>,
+		#[arg(
+			short,
+			long,
+			help = "Offer expiry time in seconds. If unset, the offer never expires"
+		)]
 		expiry_secs: Option<u32>,
-		#[arg(long, help = "Number of items requested. Can only be set for fixed-amount offers")]
+		#[arg(
+			short,
+			long,
+			requires = "amount",
+			help = "Maximum number of items a payer may buy per payment. Only for fixed-amount offers"
+		)]
 		quantity: Option<u64>,
 	},
 	#[command(about = "Send a payment for a BOLT12 offer")]
@@ -414,6 +514,13 @@ enum Commands {
 		)]
 		preimage: Option<Preimage>,
 	},
+	#[command(about = "Send temporary preflight HTLC probes for a spontaneous payment")]
+	SpontaneousSendProbes {
+		#[arg(help = "The hex-encoded public key of the destination node")]
+		node_id: String,
+		#[arg(help = "The amount to probe with, e.g. 50sat or 50000msat")]
+		amount: Amount,
+	},
 	#[command(
 		about = "Pay a BIP 21 URI, BIP 353 Human-Readable Name, BOLT11 invoice, or BOLT12 offer"
 	)]
@@ -439,6 +546,24 @@ enum Commands {
 			help = "Maximum share of a channel's total capacity to send over a channel, as a power of 1/2 (default: 2)"
 		)]
 		max_channel_saturation_power_of_half: Option<u32>,
+		/// Wait for a Lightning payment to reach a terminal state.
+		///
+		/// With no `--wait-timeout`, waits until the payment succeeds or fails.
+		/// On-chain payments already return a transaction id and are not waited on.
+		#[arg(
+			long,
+			help = "Wait until a Lightning payment succeeds or fails. On-chain payments are not waited on"
+		)]
+		wait: bool,
+		/// Optional timeout in seconds for `--wait`. Omit to wait indefinitely.
+		#[arg(
+			long,
+			value_name = "SECS",
+			requires = "wait",
+			value_parser = clap::value_parser!(u64).range(1..),
+			help = "Seconds to wait when --wait is set. Omit to wait until the payment finishes (minimum: 1)"
+		)]
+		wait_timeout: Option<u64>,
 	},
 	#[command(about = "Decode a BOLT11 invoice and display its fields")]
 	DecodeInvoice {
@@ -503,6 +628,24 @@ enum Commands {
 			help = "The difference in the CLTV value between incoming HTLCs and an outbound HTLC forwarded over the channel. This can be updated by using update-channel-config."
 		)]
 		cltv_expiry_delta: Option<u32>,
+		/// Wait for the counterparty to accept or reject the channel.
+		///
+		/// With no `--wait-timeout`, waits until the funding transaction is broadcast or the open
+		/// fails. Does not wait for the funding transaction to confirm.
+		#[arg(
+			long,
+			help = "Wait until the funding transaction is broadcast or the open fails. Does not wait for confirmations"
+		)]
+		wait: bool,
+		/// Optional timeout in seconds for `--wait`. Omit to wait indefinitely.
+		#[arg(
+			long,
+			value_name = "SECS",
+			requires = "wait",
+			value_parser = clap::value_parser!(u64).range(1..),
+			help = "Seconds to wait when --wait is set. Omit to wait until the open resolves (minimum: 1)"
+		)]
+		wait_timeout: Option<u64>,
 	},
 	#[command(
 		about = "Increase the channel balance by the given amount, funds will come from the node's on-chain wallet"
@@ -533,6 +676,15 @@ enum Commands {
 			help = "Bitcoin address to send the spliced-out funds. If not set, uses the node's on-chain wallet"
 		)]
 		address: Option<String>,
+	},
+	#[command(
+		about = "Bump a pending splice fee. Does not support general channel-opening fee bumping. LDK Node selects the fee rate; callers cannot set it"
+	)]
+	BumpChannelFundingFee {
+		#[arg(help = "The local user channel ID as a decimal u128 string")]
+		user_channel_id: String,
+		#[arg(help = "The hex-encoded public key of the channel's peer")]
+		counterparty_node_id: String,
 	},
 	#[command(about = "Return a list of known channels")]
 	ListChannels,
@@ -675,6 +827,48 @@ enum Commands {
 		#[arg(help = "The hex-encoded node ID to look up")]
 		node_id: String,
 	},
+	#[command(about = "Create a macaroon with chosen permissions")]
+	CreateMacaroon {
+		#[arg(help = "A unique name for the macaroon")]
+		name: String,
+		#[arg(
+			short,
+			long,
+			num_args = 1..,
+			conflicts_with = "preset",
+			required_unless_present = "preset",
+			help = "Permissions to grant, such as node:read or invoices:create"
+		)]
+		permissions: Vec<String>,
+		#[arg(
+            long,
+            value_parser = PossibleValuesParser::new(MacaroonPreset::ALL.map(MacaroonPreset::name))
+                .try_map(|value| value.parse::<MacaroonPreset>()),
+            conflicts_with = "permissions",
+            help = "Use a permission preset"
+        )]
+		preset: Option<MacaroonPreset>,
+	},
+	#[command(about = "Derive a restricted copy without contacting the server")]
+	DeriveMacaroon {
+		#[arg(help = "Hex-encoded macaroon to restrict")]
+		token: String,
+		#[arg(
+			long = "caveat",
+			required = true,
+			help = "Repeat for each condition, e.g. 'permissions = node:read' or 'time-before = 1800000000'"
+		)]
+		caveats: Vec<String>,
+	},
+	#[command(about = "List macaroons without their secrets")]
+	ListMacaroons,
+	#[command(about = "Revoke a macaroon")]
+	RevokeMacaroon {
+		#[arg(help = "The hex-encoded macaroon ID")]
+		id: String,
+	},
+	#[command(about = "Show permissions for the current macaroon")]
+	GetPermissions,
 	#[command(about = "Generate shell completions for the CLI")]
 	Completions {
 		#[arg(
@@ -688,6 +882,16 @@ enum Commands {
 #[tokio::main]
 async fn main() {
 	let cli = Cli::parse();
+	if let Commands::DeriveMacaroon { token, caveats } = &cli.command {
+		match ldk_server_client::macaroon::derive_macaroon(token, caveats) {
+			Ok(token) => println!("{token}"),
+			Err(error) => {
+				eprintln!("{error}");
+				std::process::exit(1);
+			},
+		}
+		return;
+	}
 
 	// short-circuit if generating completions
 	if let Commands::Completions { shell } = cli.command {
@@ -695,29 +899,29 @@ async fn main() {
 		return;
 	}
 
-	let config_path = cli.config.map(PathBuf::from).or_else(get_default_config_path);
-	let config = match config_path.as_ref() {
-		None => None,
-		Some(path) => {
-			if path.is_file() {
-				let cfg = load_config(path).unwrap_or_else(|e| {
-					eprintln!("Failed to load config file '{}': {}", path.display(), e);
-					std::process::exit(1);
-				});
-				Some(cfg)
-			} else {
-				None
-			}
-		},
-	};
+	let config = load_client_config(cli.config.map(PathBuf::from)).unwrap_or_else(|e| {
+		eprintln!("{e}");
+		std::process::exit(1);
+	});
 
-	let api_key = resolve_api_key(cli.api_key, config.as_ref())
+	let macaroon = resolve_macaroon(cli.macaroon, config.as_ref())
 		.unwrap_or_else(|e| {
-			eprintln!("Failed to resolve API key: {e}");
+			eprintln!("Failed to resolve macaroon: {e}");
 			std::process::exit(1);
 		})
 		.unwrap_or_else(|| {
-			eprintln!("API key not provided. Use --api-key or ensure the api_key file exists at {DEFAULT_DIR}/[network]/api_key");
+			match resolve_macaroon_path(config.as_ref()).unwrap_or_else(|e| {
+				eprintln!("Failed to resolve Macaroon: {e}");
+				std::process::exit(1);
+			}) {
+				Some(path) => eprintln!(
+					"Macaroon not provided. Use --macaroon or ensure the macaroon file exists at '{}'",
+					path.display()
+				),
+				None => eprintln!(
+					"Macaroon not provided. Use --macaroon; no macaroon file path could be resolved from the configuration"
+				),
+			}
 			std::process::exit(1);
 		});
 
@@ -734,7 +938,7 @@ async fn main() {
 		std::process::exit(1);
 	});
 
-	let client = LdkServerClient::new(base_url, api_key, &server_cert_pem).unwrap_or_else(|e| {
+	let client = LdkServerClient::new(base_url, macaroon, &server_cert_pem).unwrap_or_else(|e| {
 		eprintln!("Failed to create client: {e}");
 		std::process::exit(1);
 	});
@@ -753,6 +957,13 @@ async fn main() {
 		Commands::OnchainReceive => {
 			handle_response_result::<_, OnchainReceiveResponse>(
 				client.onchain_receive(OnchainReceiveRequest {}).await,
+			);
+		},
+		Commands::OnchainBumpFee { payment_id, fee_rate_sat_per_vb } => {
+			handle_response_result::<_, OnchainBumpFeeResponse>(
+				client
+					.onchain_bump_fee(OnchainBumpFeeRequest { payment_id, fee_rate_sat_per_vb })
+					.await,
 			);
 		},
 		Commands::OnchainSend { address, amount, fee_rate_sat_per_vb } => {
@@ -869,6 +1080,42 @@ async fn main() {
 				client.bolt11_receive_variable_amount_via_jit_channel(request).await,
 			);
 		},
+		Commands::Bolt11ReceiveViaJitChannelForHash {
+			amount,
+			description,
+			description_hash,
+			expiry_secs,
+			max_total_lsp_fee_limit,
+			payment_hash,
+		} => {
+			let request = Bolt11ReceiveViaJitChannelForHashRequest {
+				amount_msat: amount.to_msat(),
+				description: parse_bolt11_invoice_description(description, description_hash),
+				expiry_secs: expiry_secs.unwrap_or(DEFAULT_EXPIRY_SECS),
+				max_total_lsp_fee_limit_msat: max_total_lsp_fee_limit.map(|a| a.to_msat()),
+				payment_hash,
+			};
+			handle_response_result::<_, Bolt11ReceiveViaJitChannelForHashResponse>(
+				client.bolt11_receive_via_jit_channel_for_hash(request).await,
+			);
+		},
+		Commands::Bolt11ReceiveVariableAmountViaJitChannelForHash {
+			description,
+			description_hash,
+			expiry_secs,
+			max_proportional_lsp_fee_limit_ppm_msat,
+			payment_hash,
+		} => {
+			let request = Bolt11ReceiveVariableAmountViaJitChannelForHashRequest {
+				description: parse_bolt11_invoice_description(description, description_hash),
+				expiry_secs: expiry_secs.unwrap_or(DEFAULT_EXPIRY_SECS),
+				max_proportional_lsp_fee_limit_ppm_msat,
+				payment_hash,
+			};
+			handle_response_result::<_, Bolt11ReceiveVariableAmountViaJitChannelForHashResponse>(
+				client.bolt11_receive_variable_amount_via_jit_channel_for_hash(request).await,
+			);
+		},
 		Commands::Bolt11Send {
 			invoice,
 			amount,
@@ -892,6 +1139,32 @@ async fn main() {
 					.bolt11_send(Bolt11SendRequest {
 						invoice,
 						amount_msat,
+						route_parameters: Some(route_parameters),
+					})
+					.await,
+			);
+		},
+		Commands::Bolt11SendProbes {
+			invoice,
+			amount,
+			max_total_routing_fee,
+			max_total_cltv_expiry_delta,
+			max_path_count,
+			max_channel_saturation_power_of_half,
+		} => {
+			let route_parameters = RouteParametersConfig {
+				max_total_routing_fee_msat: max_total_routing_fee.map(|amount| amount.to_msat()),
+				max_total_cltv_expiry_delta: max_total_cltv_expiry_delta
+					.unwrap_or(DEFAULT_MAX_TOTAL_CLTV_EXPIRY_DELTA),
+				max_path_count: max_path_count.unwrap_or(DEFAULT_MAX_PATH_COUNT),
+				max_channel_saturation_power_of_half: max_channel_saturation_power_of_half
+					.unwrap_or(DEFAULT_MAX_CHANNEL_SATURATION_POWER_OF_HALF),
+			};
+			handle_response_result::<_, Bolt11SendProbesResponse>(
+				client
+					.bolt11_send_probes(Bolt11SendProbesRequest {
+						invoice,
+						amount_msat: amount.map(|amount| amount.to_msat()),
 						route_parameters: Some(route_parameters),
 					})
 					.await,
@@ -925,12 +1198,12 @@ async fn main() {
 					.await,
 			);
 		},
-		Commands::Bolt12Receive { description, amount, expiry_secs, quantity } => {
+		Commands::Bolt12Receive { amount, description, expiry_secs, quantity } => {
 			let amount_msat = amount.map(|a| a.to_msat());
 			handle_response_result::<_, Bolt12ReceiveResponse>(
 				client
 					.bolt12_receive(Bolt12ReceiveRequest {
-						description,
+						description: description.unwrap_or_default(),
 						amount_msat,
 						expiry_secs,
 						quantity,
@@ -1076,6 +1349,16 @@ async fn main() {
 					.await,
 			);
 		},
+		Commands::SpontaneousSendProbes { node_id, amount } => {
+			handle_response_result::<_, SpontaneousSendProbesResponse>(
+				client
+					.spontaneous_send_probes(SpontaneousSendProbesRequest {
+						amount_msat: amount.to_msat(),
+						node_id,
+					})
+					.await,
+			);
+		},
 		Commands::Pay {
 			uri,
 			amount,
@@ -1083,6 +1366,8 @@ async fn main() {
 			max_total_cltv_expiry_delta,
 			max_path_count,
 			max_channel_saturation_power_of_half,
+			wait,
+			wait_timeout,
 		} => {
 			let amount_msat = amount.map(|a| a.to_msat());
 			let max_total_routing_fee_msat = max_total_routing_fee.map(|a| a.to_msat());
@@ -1094,15 +1379,16 @@ async fn main() {
 				max_channel_saturation_power_of_half: max_channel_saturation_power_of_half
 					.unwrap_or(DEFAULT_MAX_CHANNEL_SATURATION_POWER_OF_HALF),
 			};
-			handle_response_result::<_, UnifiedSendResponse>(
-				client
-					.unified_send(UnifiedSendRequest {
-						uri,
-						amount_msat,
-						route_parameters: Some(route_parameters),
-					})
-					.await,
-			);
+			let request =
+				UnifiedSendRequest { uri, amount_msat, route_parameters: Some(route_parameters) };
+			if wait {
+				let timeout = wait_timeout.map(std::time::Duration::from_secs);
+				pay_wait::pay_and_wait(&client, request, timeout).await;
+			} else {
+				handle_response_result::<_, UnifiedSendResponse>(
+					client.unified_send(request).await,
+				);
+			}
 		},
 		Commands::DecodeInvoice { invoice } => {
 			handle_response_result::<_, DecodeInvoiceResponse>(
@@ -1146,6 +1432,8 @@ async fn main() {
 			forwarding_fee_proportional_millionths,
 			forwarding_fee_base_msat,
 			cltv_expiry_delta,
+			wait,
+			wait_timeout,
 		} => {
 			let amount = match channel_amount.to_sat().unwrap_or_else(|e| handle_error_msg(e)) {
 				Some(amount_sats) => open_channel_request::Amount::ChannelAmountSats(amount_sats),
@@ -1164,19 +1452,23 @@ async fn main() {
 				));
 			}
 
-			handle_response_result::<_, OpenChannelResponse>(
-				client
-					.open_channel(OpenChannelRequest {
-						node_pubkey,
-						address,
-						amount: Some(amount),
-						push_to_counterparty_msat,
-						channel_config,
-						announce_channel,
-						disable_counterparty_reserve,
-					})
-					.await,
-			);
+			let request = OpenChannelRequest {
+				node_pubkey,
+				address,
+				amount: Some(amount),
+				push_to_counterparty_msat,
+				channel_config,
+				announce_channel,
+				disable_counterparty_reserve,
+			};
+			if wait {
+				let timeout = wait_timeout.map(std::time::Duration::from_secs);
+				open_channel_wait::open_channel_and_wait(&client, request, timeout).await;
+			} else {
+				handle_response_result::<_, OpenChannelResponse>(
+					client.open_channel(request).await,
+				);
+			}
 		},
 		Commands::SpliceIn { user_channel_id, counterparty_node_id, splice_amount } => {
 			let amount = match splice_amount.to_sat().unwrap_or_else(|e| handle_error_msg(e)) {
@@ -1202,6 +1494,16 @@ async fn main() {
 						counterparty_node_id,
 						address,
 						splice_amount_sats,
+					})
+					.await,
+			);
+		},
+		Commands::BumpChannelFundingFee { user_channel_id, counterparty_node_id } => {
+			handle_response_result::<_, BumpChannelFundingFeeResponse>(
+				client
+					.bump_channel_funding_fee(BumpChannelFundingFeeRequest {
+						user_channel_id,
+						counterparty_node_id,
 					})
 					.await,
 			);
@@ -1402,7 +1704,40 @@ async fn main() {
 				client.graph_get_node(GraphGetNodeRequest { node_id }).await,
 			);
 		},
+		Commands::CreateMacaroon { name, permissions, preset } => {
+			let permissions = preset.map(MacaroonPreset::permissions).unwrap_or(permissions);
+			handle_response_result::<_, CreateMacaroonResponse>(
+				client.create_macaroon(CreateMacaroonRequest { name, permissions }).await,
+			);
+		},
+		Commands::ListMacaroons => {
+			handle_response_result::<_, ListMacaroonsResponse>(
+				client.list_macaroons(ListMacaroonsRequest {}).await,
+			);
+		},
+		Commands::RevokeMacaroon { id } => {
+			handle_response_result::<_, RevokeMacaroonResponse>(
+				client.revoke_macaroon(RevokeMacaroonRequest { id }).await,
+			);
+		},
+		Commands::GetPermissions => {
+			handle_response_result::<_, GetPermissionsResponse>(
+				client.get_permissions(GetPermissionsRequest {}).await,
+			);
+		},
+		Commands::DeriveMacaroon { .. } => unreachable!("Handled before connecting"),
 		Commands::Completions { .. } => unreachable!("Handled above"),
+	}
+}
+
+fn load_client_config(explicit_path: Option<PathBuf>) -> Result<Option<Config>, String> {
+	let config_path = explicit_path.clone().or_else(get_default_config_path);
+	match config_path {
+		Some(path) if path.is_file() => load_config(&path).map(Some),
+		Some(path) if explicit_path.is_some() => {
+			Err(format!("Config file '{}' does not exist or is not a file", path.display()))
+		},
+		_ => Ok(None),
 	}
 }
 
@@ -1467,7 +1802,7 @@ where
 /// in terminal output rather than silently reordering displayed text.
 /// serde_json already escapes ASCII control characters (U+0000–U+001F), but bidi
 /// overrides (U+200E–U+2069) pass through unescaped.
-fn sanitize_for_terminal(s: String) -> String {
+pub(crate) fn sanitize_for_terminal(s: String) -> String {
 	fn is_bidi_control(c: char) -> bool {
 		matches!(
 			c,
@@ -1498,7 +1833,17 @@ fn sanitize_for_terminal(s: String) -> String {
 	out
 }
 
-fn handle_response_result<Rs, Js>(response: Result<Rs, LdkServerError>)
+pub(crate) fn print_response<T: Serialize + std::fmt::Debug>(value: &T) {
+	match serde_json::to_string_pretty(value) {
+		Ok(json) => println!("{}", sanitize_for_terminal(json)),
+		Err(e) => {
+			eprintln!("Error serializing response ({value:?}) to JSON: {e}");
+			std::process::exit(1);
+		},
+	}
+}
+
+pub(crate) fn handle_response_result<Rs, Js>(response: Result<Rs, LdkServerError>)
 where
 	Rs: Into<Js>,
 	Js: Serialize + std::fmt::Debug,
@@ -1506,13 +1851,7 @@ where
 	match response {
 		Ok(response) => {
 			let json_response: Js = response.into();
-			match serde_json::to_string_pretty(&json_response) {
-				Ok(json) => println!("{}", sanitize_for_terminal(json)),
-				Err(e) => {
-					eprintln!("Error serializing response ({json_response:?}) to JSON: {e}");
-					std::process::exit(1);
-				},
-			}
+			print_response(&json_response);
 		},
 		Err(e) => {
 			handle_error(e);
@@ -1530,12 +1869,10 @@ fn parse_bolt11_invoice_description(
 		(None, Some(hash)) => Some(Bolt11InvoiceDescription {
 			kind: Some(bolt11_invoice_description::Kind::Hash(hash)),
 		}),
-		(Some(_), Some(_)) => {
-			handle_error(LdkServerError::new(
-				InvalidRequestError,
-				"Only one of description or description_hash can be set.".to_string(),
-			));
-		},
+		(Some(_), Some(_)) => handle_error(LdkServerError::new(
+			InvalidRequestError,
+			"Only one of description or description_hash can be set.".to_string(),
+		)),
 		(None, None) => None,
 	}
 }
@@ -1558,10 +1895,11 @@ fn handle_error_msg(msg: String) -> ! {
 	std::process::exit(1);
 }
 
-fn handle_error(e: LdkServerError) -> ! {
+pub(crate) fn handle_error(e: LdkServerError) -> ! {
 	let error_type = match e.error_code {
 		InvalidRequestError => "Invalid Request",
 		AuthError => "Authentication Error",
+		AuthorizationError => "Permission Denied",
 		LightningError => "Lightning Error",
 		InternalServerError => "Internal Server Error",
 		InternalError => "Internal Error",
@@ -1573,6 +1911,91 @@ fn handle_error(e: LdkServerError) -> ! {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn macaroon_presets_parse_and_appear_in_help() {
+		for (name, expected) in [
+			("readonly", MacaroonPreset::Readonly),
+			("invoice", MacaroonPreset::Invoice),
+			("admin", MacaroonPreset::Admin),
+		] {
+			let cli = Cli::try_parse_from([
+				"ldk-server-cli",
+				"create-macaroon",
+				"test",
+				"--preset",
+				name,
+			])
+			.unwrap();
+			let Commands::CreateMacaroon { preset, .. } = cli.command else {
+				panic!("Expected CreateMacaroon");
+			};
+			assert_eq!(preset, Some(expected));
+		}
+		assert!(Cli::try_parse_from([
+			"ldk-server-cli",
+			"create-macaroon",
+			"test",
+			"--preset",
+			"unknown",
+		])
+		.is_err());
+		let help = Cli::try_parse_from(["ldk-server-cli", "create-macaroon", "--help"])
+			.err()
+			.unwrap()
+			.to_string();
+		assert!(help.contains("[possible values: readonly, invoice, admin]"));
+	}
+
+	#[test]
+	fn onchain_bump_fee_arguments() {
+		for rate in [None, Some("12")] {
+			let mut args = vec!["ldk-server-cli", "onchain-bump-fee", "payment"];
+			if let Some(rate) = rate {
+				args.extend(["--fee-rate-sat-per-vb", rate]);
+			}
+			let cli = Cli::try_parse_from(args).unwrap();
+			match cli.command {
+				Commands::OnchainBumpFee { payment_id, fee_rate_sat_per_vb } => {
+					assert_eq!(payment_id, "payment");
+					assert_eq!(fee_rate_sat_per_vb, rate.map(|r| r.parse().unwrap()));
+				},
+				_ => panic!("wrong command"),
+			}
+		}
+		for rate in ["-1", "1.5", "18446744073709551616"] {
+			assert!(Cli::try_parse_from([
+				"ldk-server-cli",
+				"onchain-bump-fee",
+				"payment",
+				"--fee-rate-sat-per-vb",
+				rate
+			])
+			.is_err());
+		}
+	}
+
+	#[test]
+	fn bump_channel_funding_fee_arguments() {
+		let cli = Cli::try_parse_from(["ldk-server-cli", "bump-channel-funding-fee", "42", "peer"])
+			.unwrap();
+		match cli.command {
+			Commands::BumpChannelFundingFee { user_channel_id, counterparty_node_id } => {
+				assert_eq!(user_channel_id, "42");
+				assert_eq!(counterparty_node_id, "peer");
+			},
+			_ => panic!("wrong command"),
+		}
+		assert!(Cli::try_parse_from([
+			"ldk-server-cli",
+			"bump-channel-funding-fee",
+			"42",
+			"peer",
+			"--fee-rate-sat-per-vb",
+			"10"
+		])
+		.is_err());
+	}
 
 	#[tokio::test]
 	async fn fetch_paginated_collects_multiple_pages() {
@@ -1597,6 +2020,18 @@ mod tests {
 
 		assert_eq!(response.list, vec![1, 2, 3]);
 		assert!(response.next_page_token.is_none());
+	}
+
+	#[test]
+	fn load_client_config_rejects_missing_explicit_path() {
+		let nonce =
+			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+		let path = std::env::temp_dir()
+			.join(format!("ldk-server-cli-missing-config-{}-{nonce}.toml", std::process::id()));
+
+		let error = load_client_config(Some(path.clone())).unwrap_err();
+
+		assert!(error.contains(&path.display().to_string()));
 	}
 
 	#[test]

@@ -11,18 +11,21 @@ use hex_conservative::DisplayHex;
 use ldk_server_client::client::LdkServerClient;
 use ldk_server_client::ldk_server_grpc::api::{
 	Bolt11ClaimForIdRequest, Bolt11FailForIdRequest, Bolt11ReceiveForHashRequest,
-	Bolt11ReceiveRequest, Bolt11ReceiveVariableAmountViaJitChannelRequest,
-	Bolt11ReceiveViaJitChannelRequest, Bolt11SendRequest, Bolt11SendUnderpayingRequest,
-	Bolt12CreatePayerProofRequest, Bolt12ReceiveRefundRequest, Bolt12ReceiveRequest,
-	Bolt12SendRefundRequest, Bolt12SendRequest, CloseChannelRequest, ConnectPeerRequest,
-	DecodeInvoiceRequest, DecodeOfferRequest, DisconnectPeerRequest,
-	ExportPathfindingScoresRequest, ForceCloseChannelRequest, GetBalancesRequest,
-	GetChannelForwardingStatsRequest, GetForwardedPaymentDetailsRequest,
-	GetForwardedPaymentTrackingModeRequest, GetNodeInfoRequest, GetPaymentDetailsRequest,
-	GraphGetChannelRequest, GraphGetNodeRequest, GraphListChannelsRequest, GraphListNodesRequest,
-	ListChannelForwardingStatsRequest, ListChannelPairForwardingStatsRequest, ListChannelsRequest,
-	ListForwardedPaymentsRequest, ListPaymentsRequest, ListPeersRequest, OnchainReceiveRequest,
-	OnchainSendRequest, OpenChannelRequest, SignMessageRequest, SpliceInRequest, SpliceOutRequest,
+	Bolt11ReceiveRequest, Bolt11ReceiveVariableAmountViaJitChannelForHashRequest,
+	Bolt11ReceiveVariableAmountViaJitChannelRequest, Bolt11ReceiveViaJitChannelForHashRequest,
+	Bolt11ReceiveViaJitChannelRequest, Bolt11SendProbesRequest, Bolt11SendRequest,
+	Bolt11SendUnderpayingRequest, Bolt12CreatePayerProofRequest, Bolt12ReceiveRefundRequest,
+	Bolt12ReceiveRequest, Bolt12SendRefundRequest, Bolt12SendRequest, BumpChannelFundingFeeRequest,
+	CloseChannelRequest, ConnectPeerRequest, CreateMacaroonRequest, DecodeInvoiceRequest,
+	DecodeOfferRequest, DisconnectPeerRequest, ExportPathfindingScoresRequest,
+	ForceCloseChannelRequest, GetBalancesRequest, GetChannelForwardingStatsRequest,
+	GetForwardedPaymentDetailsRequest, GetForwardedPaymentTrackingModeRequest, GetNodeInfoRequest,
+	GetPaymentDetailsRequest, GetPermissionsRequest, GraphGetChannelRequest, GraphGetNodeRequest,
+	GraphListChannelsRequest, GraphListNodesRequest, ListChannelForwardingStatsRequest,
+	ListChannelPairForwardingStatsRequest, ListChannelsRequest, ListForwardedPaymentsRequest,
+	ListMacaroonsRequest, ListPaymentsRequest, ListPeersRequest, OnchainBumpFeeRequest,
+	OnchainReceiveRequest, OnchainSendRequest, OpenChannelRequest, RevokeMacaroonRequest,
+	SignMessageRequest, SpliceInRequest, SpliceOutRequest, SpontaneousSendProbesRequest,
 	SpontaneousSendRequest, UnifiedSendRequest, UpdateChannelConfigRequest, VerifySignatureRequest,
 };
 use ldk_server_client::ldk_server_grpc::types::RouteParametersConfig;
@@ -122,6 +125,38 @@ where
 	Ok(request)
 }
 
+pub async fn handle_create_macaroon(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: CreateMacaroonRequest = parse_request(args)?;
+	let response = client.create_macaroon(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_list_macaroons(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: ListMacaroonsRequest = parse_request(args)?;
+	let response = client.list_macaroons(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_revoke_macaroon(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: RevokeMacaroonRequest = parse_request(args)?;
+	let response = client.revoke_macaroon(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_get_permissions(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: GetPermissionsRequest = parse_request(args)?;
+	let response = client.get_permissions(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
 pub async fn handle_get_node_info(
 	client: &LdkServerClient, _args: Value,
 ) -> Result<Value, McpError> {
@@ -141,6 +176,14 @@ pub async fn handle_onchain_receive(
 ) -> Result<Value, McpError> {
 	let response =
 		client.onchain_receive(OnchainReceiveRequest {}).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_onchain_bump_fee(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: OnchainBumpFeeRequest = parse_request(args)?;
+	let response = client.onchain_bump_fee(request).await.map_err(McpError::from)?;
 	serialize_response(response)
 }
 
@@ -213,12 +256,49 @@ pub async fn handle_bolt11_receive_variable_amount_via_jit_channel(
 	serialize_response(response)
 }
 
+pub async fn handle_bolt11_receive_via_jit_channel_for_hash(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let mut request: Bolt11ReceiveViaJitChannelForHashRequest = parse_request(args)?;
+	if request.expiry_secs == 0 {
+		request.expiry_secs = DEFAULT_EXPIRY_SECS;
+	}
+	let response =
+		client.bolt11_receive_via_jit_channel_for_hash(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_bolt11_receive_variable_amount_via_jit_channel_for_hash(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let mut request: Bolt11ReceiveVariableAmountViaJitChannelForHashRequest = parse_request(args)?;
+	if request.expiry_secs == 0 {
+		request.expiry_secs = DEFAULT_EXPIRY_SECS;
+	}
+	let response = client
+		.bolt11_receive_variable_amount_via_jit_channel_for_hash(request)
+		.await
+		.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
 pub async fn handle_bolt11_send(client: &LdkServerClient, args: Value) -> Result<Value, McpError> {
 	let request: Bolt11SendRequest =
 		parse_request_with_route_parameters(args, |request: &mut Bolt11SendRequest| {
 			&mut request.route_parameters
 		})?;
 	let response = client.bolt11_send(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_bolt11_send_probes(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: Bolt11SendProbesRequest =
+		parse_request_with_route_parameters(args, |request: &mut Bolt11SendProbesRequest| {
+			&mut request.route_parameters
+		})?;
+	let response = client.bolt11_send_probes(request).await.map_err(McpError::from)?;
 	serialize_response(response)
 }
 
@@ -291,6 +371,14 @@ pub async fn handle_spontaneous_send(
 	serialize_response(response)
 }
 
+pub async fn handle_spontaneous_send_probes(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: SpontaneousSendProbesRequest = parse_request(args)?;
+	let response = client.spontaneous_send_probes(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
 pub async fn handle_unified_send(client: &LdkServerClient, args: Value) -> Result<Value, McpError> {
 	let request: UnifiedSendRequest =
 		parse_request_with_route_parameters(args, |request: &mut UnifiedSendRequest| {
@@ -315,6 +403,14 @@ pub async fn handle_splice_in(client: &LdkServerClient, args: Value) -> Result<V
 pub async fn handle_splice_out(client: &LdkServerClient, args: Value) -> Result<Value, McpError> {
 	let request: SpliceOutRequest = parse_request(args)?;
 	let response = client.splice_out(request).await.map_err(McpError::from)?;
+	serialize_response(response)
+}
+
+pub async fn handle_bump_channel_funding_fee(
+	client: &LdkServerClient, args: Value,
+) -> Result<Value, McpError> {
+	let request: BumpChannelFundingFeeRequest = parse_request(args)?;
+	let response = client.bump_channel_funding_fee(request).await.map_err(McpError::from)?;
 	serialize_response(response)
 }
 
@@ -525,12 +621,57 @@ pub async fn handle_graph_get_node(
 #[cfg(test)]
 mod tests {
 	use ldk_server_client::ldk_server_grpc::api::{
-		onchain_send_request, open_channel_request, splice_in_request,
+		onchain_send_request, open_channel_request, splice_in_request, CreateMacaroonRequest,
+		RevokeMacaroonRequest,
 	};
 
 	use super::*;
 
 	const NODE_PUBKEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+	#[test]
+	fn parses_macaroon_management_arguments() {
+		let request: CreateMacaroonRequest =
+			parse_request(json!({"name": "reader", "permissions": ["node:read"]})).unwrap();
+		assert_eq!(request.name, "reader");
+		assert_eq!(request.permissions, vec!["node:read"]);
+		assert!(parse_request::<CreateMacaroonRequest>(
+			json!({"name": "reader", "permissions": "node:read"})
+		)
+		.is_err());
+		assert!(parse_request::<RevokeMacaroonRequest>(json!({"id": 123})).is_err());
+	}
+
+	#[test]
+	fn onchain_bump_fee_argument_mapping() {
+		let id = "ab".repeat(32);
+		for rate in [None, Some(12)] {
+			let mut args = json!({"payment_id": id});
+			if let Some(rate) = rate {
+				args["fee_rate_sat_per_vb"] = json!(rate);
+			}
+			let request: OnchainBumpFeeRequest = parse_request(args).unwrap();
+			assert_eq!(request.payment_id, id);
+			assert_eq!(request.fee_rate_sat_per_vb, rate);
+		}
+		for rate in [json!(-1), json!(1.5), json!("10")] {
+			assert!(parse_request::<OnchainBumpFeeRequest>(json!({
+				"payment_id": id, "fee_rate_sat_per_vb": rate
+			}))
+			.is_err());
+		}
+	}
+
+	#[test]
+	fn bump_channel_funding_fee_argument_mapping() {
+		let args = json!({
+			"user_channel_id": "340282366920938463463374607431768211455",
+			"counterparty_node_id": "peer"
+		});
+		let request: BumpChannelFundingFeeRequest = parse_request(args).unwrap();
+		assert_eq!(request.user_channel_id, u128::MAX.to_string());
+		assert_eq!(request.counterparty_node_id, "peer");
+	}
 
 	#[test]
 	fn parse_request_with_amount_accepts_all() {

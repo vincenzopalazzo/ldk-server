@@ -95,6 +95,10 @@ pub struct GetNodeInfoResponse {
 	/// been merged since the node was initialized.
 	#[prost(uint64, optional, tag = "15")]
 	pub latest_pathfinding_scores_sync_timestamp: ::core::option::Option<u64>,
+	/// The ldk-server build that is serving this request, in the same form as `ldk-server --version`:
+	/// `<cargo version> (<git commit>)`.
+	#[prost(string, tag = "16")]
+	pub version: ::prost::alloc::string::String,
 }
 /// Retrieve a new on-chain funding address.
 /// See more: <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.OnchainPayment.html#method.new_address>
@@ -158,6 +162,35 @@ pub mod onchain_send_request {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OnchainSendResponse {
 	/// The transaction ID of the broadcasted transaction.
+	#[prost(string, tag = "1")]
+	pub txid: ::prost::alloc::string::String,
+}
+/// Replace an unconfirmed outbound on-chain payment with a higher-fee transaction.
+/// Channel funding payments (including splices) are not eligible.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OnchainBumpFeeRequest {
+	/// The payment ID from ListPayments or GetPaymentDetails: 32 bytes encoded as hex.
+	/// This is not the displayed transaction ID.
+	#[prost(string, tag = "1")]
+	pub payment_id: ::prost::alloc::string::String,
+	/// Absolute fee rate in satoshis per virtual byte, not a fee increment.
+	/// Must be positive and high enough to replace the current transaction.
+	/// If omitted, LDK Node selects a rate from its estimate and the RBF minimum.
+	#[prost(uint64, optional, tag = "2")]
+	pub fee_rate_sat_per_vb: ::core::option::Option<u64>,
+}
+/// The response for OnchainBumpFee. On failure, a gRPC error status is returned.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OnchainBumpFeeResponse {
+	/// The replacement transaction ID. The recipient amount is preserved.
 	#[prost(string, tag = "1")]
 	pub txid: ::prost::alloc::string::String,
 }
@@ -245,7 +278,7 @@ pub struct Bolt11ReceiveForHashResponse {
 	pub invoice: ::prost::alloc::string::String,
 }
 /// Manually claim a payment for a given payment ID with the corresponding preimage.
-/// This should be used to claim payments created via `Bolt11ReceiveForHash`.
+/// This should be used to claim payments created via `Bolt11ReceiveForHash`, `Bolt11ReceiveViaJitChannelForHash` or `Bolt11ReceiveVariableAmountViaJitChannelForHash`.
 /// See more: <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.Bolt11Payment.html#method.claim_for_id>
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -275,7 +308,7 @@ pub struct Bolt11ClaimForIdRequest {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Bolt11ClaimForIdResponse {}
 /// Manually fail a payment for a given payment ID.
-/// This should be used to reject payments created via `Bolt11ReceiveForHash`.
+/// This should be used to reject payments created via `Bolt11ReceiveForHash`, `Bolt11ReceiveViaJitChannelForHash` or `Bolt11ReceiveVariableAmountViaJitChannelForHash`.
 /// See more: <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.Bolt11Payment.html#method.fail_for_id>
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -360,6 +393,86 @@ pub struct Bolt11ReceiveVariableAmountViaJitChannelResponse {
 	#[prost(string, tag = "1")]
 	pub invoice: ::prost::alloc::string::String,
 }
+/// Return a BOLT11 payable invoice for a given payment hash, received via an
+/// LSPS2 just-in-time channel.
+/// The inbound payment will NOT be automatically claimed upon arrival.
+/// Instead, the payment will need to be manually claimed by calling `Bolt11ClaimForId`
+/// or manually failed by calling `Bolt11FailForId`.
+/// See more: <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.Bolt11Payment.html#method.receive_via_jit_channel_for_hash>
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bolt11ReceiveViaJitChannelForHashRequest {
+	/// The amount in millisatoshi to request.
+	#[prost(uint64, tag = "1")]
+	pub amount_msat: u64,
+	/// An optional description to attach along with the invoice.
+	/// Will be set in the description field of the encoded payment request.
+	#[prost(message, optional, tag = "2")]
+	pub description: ::core::option::Option<super::types::Bolt11InvoiceDescription>,
+	/// Invoice expiry time in seconds.
+	#[prost(uint32, tag = "3")]
+	pub expiry_secs: u32,
+	/// Optional upper bound for the total fee an LSP may deduct when opening the JIT channel.
+	#[prost(uint64, optional, tag = "4")]
+	pub max_total_lsp_fee_limit_msat: ::core::option::Option<u64>,
+	/// The hex-encoded 32-byte payment hash to use for the invoice.
+	/// Use a new payment hash for each invoice. Reuse is unsafe and can cause loss of funds.
+	#[prost(string, tag = "5")]
+	pub payment_hash: ::prost::alloc::string::String,
+}
+/// The response for the `Bolt11ReceiveViaJitChannelForHash` RPC. On failure, a gRPC error status is returned.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bolt11ReceiveViaJitChannelForHashResponse {
+	/// An invoice for a payment within the Lightning Network.
+	#[prost(string, tag = "1")]
+	pub invoice: ::prost::alloc::string::String,
+}
+/// Return a variable-amount BOLT11 invoice for a given payment hash, received via an
+/// LSPS2 just-in-time channel.
+/// The inbound payment will NOT be automatically claimed upon arrival.
+/// Instead, the payment will need to be manually claimed by calling `Bolt11ClaimForId`
+/// or manually failed by calling `Bolt11FailForId`.
+/// See more: <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.Bolt11Payment.html#method.receive_variable_amount_via_jit_channel_for_hash>
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bolt11ReceiveVariableAmountViaJitChannelForHashRequest {
+	/// An optional description to attach along with the invoice.
+	/// Will be set in the description field of the encoded payment request.
+	#[prost(message, optional, tag = "1")]
+	pub description: ::core::option::Option<super::types::Bolt11InvoiceDescription>,
+	/// Invoice expiry time in seconds.
+	#[prost(uint32, tag = "2")]
+	pub expiry_secs: u32,
+	/// Optional upper bound for the proportional fee, in parts-per-million millisatoshis, that an
+	/// LSP may deduct when opening the JIT channel.
+	#[prost(uint64, optional, tag = "3")]
+	pub max_proportional_lsp_fee_limit_ppm_msat: ::core::option::Option<u64>,
+	/// The hex-encoded 32-byte payment hash to use for the invoice.
+	/// Use a new payment hash for each invoice. Reuse is unsafe and can cause loss of funds.
+	#[prost(string, tag = "4")]
+	pub payment_hash: ::prost::alloc::string::String,
+}
+/// The response for the `Bolt11ReceiveVariableAmountViaJitChannelForHash` RPC. On failure, a gRPC error status is returned.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bolt11ReceiveVariableAmountViaJitChannelForHashResponse {
+	/// An invoice for a payment within the Lightning Network.
+	#[prost(string, tag = "1")]
+	pub invoice: ::prost::alloc::string::String,
+}
 /// Send a payment for a BOLT11 invoice.
 /// See more: <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.Bolt11Payment.html#method.send>
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -391,6 +504,31 @@ pub struct Bolt11SendResponse {
 	#[prost(string, tag = "1")]
 	pub payment_id: ::prost::alloc::string::String,
 }
+/// Send temporary preflight HTLC probes along routes for a BOLT11 invoice. Probes train the scorer
+/// and may temporarily lock channel liquidity.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bolt11SendProbesRequest {
+	/// A BOLT11 invoice to probe routes for.
+	#[prost(string, tag = "1")]
+	pub invoice: ::prost::alloc::string::String,
+	/// Optional amount in millisatoshis to probe with. Set this for a variable-amount invoice.
+	#[prost(uint64, optional, tag = "2")]
+	pub amount_msat: ::core::option::Option<u64>,
+	/// Configuration options for payment routing and pathfinding.
+	#[prost(message, optional, tag = "3")]
+	pub route_parameters: ::core::option::Option<super::types::RouteParametersConfig>,
+}
+/// The response for Bolt11SendProbes. Probe outcomes are reflected in the scorer.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bolt11SendProbesResponse {}
 /// Send part of the amount for a fixed-amount BOLT11 invoice.
 /// Other nodes must send partial payments for the same invoice until the combined amount equals the invoice amount.
 /// Without those payments, the receiver holds the incomplete MPP payment and eventually fails it.
@@ -424,6 +562,8 @@ pub struct Bolt11SendUnderpayingResponse {
 }
 /// Returns a BOLT12 offer for the given amount, if specified.
 ///
+/// The offer is reusable: it can be paid any number of times until it expires.
+///
 /// See more:
 /// - <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.Bolt12Payment.html#method.receive>
 /// - <https://docs.rs/ldk-node/latest/ldk_node/payment/struct.Bolt12Payment.html#method.receive_variable_amount>
@@ -437,13 +577,15 @@ pub struct Bolt12ReceiveRequest {
 	/// Will be set in the description field of the encoded offer.
 	#[prost(string, tag = "1")]
 	pub description: ::prost::alloc::string::String,
-	/// The amount in millisatoshi to send. If unset, a "zero-amount" or variable-amount offer is returned.
+	/// The amount in millisatoshi to request per item. If unset, a "zero-amount" or variable-amount
+	/// offer is returned.
 	#[prost(uint64, optional, tag = "2")]
 	pub amount_msat: ::core::option::Option<u64>,
-	/// Offer expiry time in seconds.
+	/// Offer expiry time in seconds. If unset, the offer never expires.
 	#[prost(uint32, optional, tag = "3")]
 	pub expiry_secs: ::core::option::Option<u32>,
-	/// If set, it represents the number of items requested, can only be set for fixed-amount offers.
+	/// If set, the maximum number of items a payer may request in a single payment. This does not
+	/// limit how many times the offer can be paid. Can only be set for fixed-amount offers.
 	#[prost(uint64, optional, tag = "4")]
 	pub quantity: ::core::option::Option<u64>,
 }
@@ -633,6 +775,28 @@ pub struct SpontaneousSendResponse {
 	#[prost(string, tag = "1")]
 	pub payment_id: ::prost::alloc::string::String,
 }
+/// Send temporary preflight HTLC probes along routes to the given node for a spontaneous payment.
+/// Probes train the scorer and may temporarily lock channel liquidity.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpontaneousSendProbesRequest {
+	/// The amount in millisatoshis to probe with.
+	#[prost(uint64, tag = "1")]
+	pub amount_msat: u64,
+	/// The hex-encoded public key of the destination node.
+	#[prost(string, tag = "2")]
+	pub node_id: ::prost::alloc::string::String,
+}
+/// The response for SpontaneousSendProbes. Probe outcomes are reflected in the scorer.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SpontaneousSendProbesResponse {}
 /// Selects all available on-chain funds.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -773,6 +937,30 @@ pub struct SpliceOutResponse {
 	#[prost(string, tag = "1")]
 	pub address: ::prost::alloc::string::String,
 }
+/// Replace a pending splice transaction with a higher-fee transaction.
+/// This does not support general channel-opening fee bumping.
+/// LDK Node selects the fee rate; callers cannot set it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BumpChannelFundingFeeRequest {
+	/// The local user channel ID as a decimal u128 string.
+	#[prost(string, tag = "1")]
+	pub user_channel_id: ::prost::alloc::string::String,
+	/// The hex-encoded public key of the channel's peer.
+	#[prost(string, tag = "2")]
+	pub counterparty_node_id: ::prost::alloc::string::String,
+}
+/// The pending splice fee bump was initiated. Confirmation is asynchronous.
+/// On failure, a gRPC error status is returned, including when no splice is pending.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BumpChannelFundingFeeResponse {}
 /// Update the config for a previously opened channel.
 /// See more: <https://docs.rs/ldk-node/latest/ldk_node/struct.Node.html#method.update_channel_config>
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1551,3 +1739,97 @@ pub struct DecodeOfferResponse {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SubscribeEventsRequest {}
+/// Macaroon details, without the token or root key.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MacaroonInfo {
+	/// The hex ID used to revoke this macaroon.
+	#[prost(string, tag = "1")]
+	pub id: ::prost::alloc::string::String,
+	/// The name chosen when this macaroon was created.
+	#[prost(string, tag = "2")]
+	pub name: ::prost::alloc::string::String,
+	/// Granted permissions. GetPermissions returns those the caller can use.
+	#[prost(string, repeated, tag = "3")]
+	pub permissions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+	/// Restrictions that must all pass.
+	#[prost(string, repeated, tag = "4")]
+	pub caveats: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// Create a macaroon with chosen permissions.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateMacaroonRequest {
+	/// A unique name for the macaroon.
+	#[prost(string, tag = "1")]
+	pub name: ::prost::alloc::string::String,
+	/// The permissions to grant. Use "admin" by itself for unrestricted access.
+	#[prost(string, repeated, tag = "2")]
+	pub permissions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// The new macaroon details and its private hex-encoded v2 token.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateMacaroonResponse {
+	#[prost(message, optional, tag = "1")]
+	pub macaroon: ::core::option::Option<MacaroonInfo>,
+	#[prost(string, tag = "2")]
+	pub token: ::prost::alloc::string::String,
+}
+/// List macaroons created by the server, without secrets.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListMacaroonsRequest {}
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListMacaroonsResponse {
+	#[prost(message, repeated, tag = "1")]
+	pub macaroons: ::prost::alloc::vec::Vec<MacaroonInfo>,
+}
+/// Revoke a macaroon by ID.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RevokeMacaroonRequest {
+	#[prost(string, tag = "1")]
+	pub id: ::prost::alloc::string::String,
+}
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RevokeMacaroonResponse {}
+/// Show the calling macaroon's ID, name, permissions, and caveats.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetPermissionsRequest {}
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetPermissionsResponse {
+	#[prost(message, optional, tag = "1")]
+	pub macaroon: ::core::option::Option<MacaroonInfo>,
+}

@@ -15,24 +15,107 @@ underlying LDK Node documentation.
 
 ## Authentication
 
-Every gRPC request must include an `x-auth` metadata header with an HMAC-SHA256 signature:
+Each request needs a hex-encoded v2 macaroon in the `macaroon` header:
 
+```text
+macaroon: <hex-encoded-request-macaroon>
 ```
-x-auth: HMAC <unix_timestamp>:<hmac_hex>
+
+Keep your original macaroon private. The client uses it to make a token for each request,
+as described below. All requests use TLS.
+
+You can add caveats to make a restricted copy of your macaroon without contacting the server.
+A caveat limits its permissions, allowed methods, or expiry time. Added caveats can only reduce
+access. See [Restrictions](#restrictions) for examples.
+
+### Request binding
+
+The Rust client, CLI, and MCP handle request binding automatically. They keep your macaroon
+private and send a copy tied to the request's method, body, and time.
+
+Custom clients must add one final caveat:
+
+```text
+request = <unix-seconds> <RpcMethod> <body-sha256>
 ```
 
-Where:
+Use Unix time in seconds, a method name such as `OnchainSend`, and the lowercase SHA-256 hash
+of the exact gRPC body, including its five-byte frame header. Rust clients can use
+`macaroon::bind_macaroon_to_request`.
 
-- `unix_timestamp` is the current time in seconds since the Unix epoch
-- `hmac_hex` is the hex-encoded result of
-  `HMAC-SHA256(api_key_bytes, timestamp_be_bytes || grpc_request_body_bytes)`
-    - `api_key_bytes` is the API key string encoded as UTF-8 bytes
-    - `timestamp_be_bytes` is the timestamp as a big-endian 8-byte unsigned integer
-    - `grpc_request_body_bytes` is the raw gRPC request body sent over HTTP/2, including
-      the 5-byte gRPC message frame
+Client and server clocks must be within 60 seconds. The token cannot authorize a different
+request, but the same request can still be replayed while the token is valid.
 
-The server rejects requests where the timestamp differs from the server's clock by more than
-**60 seconds**.
+See [Request proof format](request-binding.md) for exact encoding rules and an example.
+
+### Restrictions
+
+A caveat is a condition that limits what a macaroon can do. All caveats must pass:
+
+| Caveat | Meaning |
+|--------|---------|
+| `permissions = node:read,payments:read` | Allow only these permissions |
+| `method = GetNodeInfo` | Allow this RPC method and `GetPermissions` |
+| `time-before = 1800000000` | Expire at this Unix time in seconds |
+
+Added caveats can only reduce access. They cannot restore permissions or extend the expiry time.
+`GetPermissions` ignores method restrictions, but still requires a valid, unexpired macaroon.
+
+Derive a restricted copy without contacting the server:
+
+```bash
+ldk-server-cli derive-macaroon "$MACAROON" \
+  --caveat 'permissions = node:read' \
+  --caveat 'method = GetNodeInfo' \
+  --caveat "time-before = $EXPIRY_UNIX_SECONDS"
+```
+
+The command prints a hex token. Rust clients can use `macaroon::derive_macaroon`.
+Give the copy to the application and keep the original private.
+
+### Create and revoke tokens
+
+Use `CreateMacaroon` to give each client a token you can revoke separately. New tokens keep
+all the caller's restrictions. Revoking the caller's token does not revoke these new tokens.
+
+Copies made with `derive-macaroon` share the original token's ID. Revoking that ID blocks
+all those copies. The server cannot list copies made locally.
+
+Revocation and expiry block new requests. Existing event streams stay open until the client
+disconnects or the server stops. Reconnecting requires a valid token.
+
+See [Macaroon Management](#macaroon-management) for the RPCs and
+[Operations](operations.md#macaroons) for storage and recovery.
+
+### Macaroon Permissions
+
+Choose the permissions each client needs, or use `admin` by itself for full access.
+The CLI also has `readonly`, `invoice`, and `admin` presets.
+RPCs with no permission mapping return `UNIMPLEMENTED`, even for admin tokens.
+
+| Permission | Access |
+| ---------- | ------ |
+| `node:read` | Node information, balances, and pathfinding scores |
+| `onchain:receive` | Create on-chain receive addresses |
+| `onchain:send` | Send on-chain funds or bump an on-chain payment fee |
+| `invoices:create` | Create BOLT11/BOLT12 invoices and incoming refund requests |
+| `payments:read` | Read payments, forwarded payments, and forwarding statistics |
+| `payments:claim` | Claim or fail held BOLT11 payments |
+| `payments:send` | Send BOLT11, BOLT12, spontaneous and unified payments and probes; splice out |
+| `channels:read` | List channels |
+| `channels:manage` | Open, configure, cooperatively close, splice funds into channels, or bump pending splice fees. Opening a channel can push funds to the counterparty, so this permission can move funds out of the node |
+| `channels:force_close` | Force-close channels |
+| `peers:read` | List peers |
+| `peers:manage` | Connect or disconnect peers |
+| `messages:sign` | Sign messages and create BOLT12 payer proofs |
+| `messages:verify` | Verify message signatures |
+| `graph:read` | Read network graph data |
+| `utilities:read` | Decode invoices and offers |
+| `events:read` | Subscribe to the event stream |
+| `macaroons:manage` | Create, list, and revoke macaroons within your permissions |
+
+MCP provides token management through `create_macaroon`, `list_macaroons`, `revoke_macaroon`,
+and `get_permissions`.
 
 ## TLS
 
@@ -67,9 +150,10 @@ Errors are returned as standard gRPC status codes:
 | gRPC Code                 | Meaning                                                          |
 |---------------------------|------------------------------------------------------------------|
 | `INVALID_ARGUMENT` (3)    | Malformed request or invalid parameters                          |
+| `PERMISSION_DENIED` (7)   | Missing permission or a caveat that does not pass                    |
 | `FAILED_PRECONDITION` (9) | Lightning operation error (e.g., insufficient balance, no route) |
 | `INTERNAL` (13)           | Server-side bug                                                  |
-| `UNAUTHENTICATED` (16)    | Missing or invalid `x-auth` header                               |
+| `UNAUTHENTICATED` (16)    | Missing, invalid, or revoked macaroon                               |
 
 The `grpc-message` trailer contains a human-readable error description.
 
@@ -79,10 +163,10 @@ All RPCs are unary (single request, single response) unless noted otherwise.
 
 ### Node Information
 
-| RPC           | Description                                                                         |
-|---------------|-------------------------------------------------------------------------------------|
-| `GetNodeInfo` | Node ID, best block, sync timestamps, listening/announcement addresses, alias, URIs |
-| `GetBalances` | On-chain, Lightning channel, and claimable balance breakdown                        |
+| RPC           | Description                                                                                          |
+|---------------|------------------------------------------------------------------------------------------------------|
+| `GetNodeInfo` | Node ID, best block, sync timestamps, listening/announcement addresses, alias, URIs, server version  |
+| `GetBalances` | On-chain, Lightning channel, and claimable balance breakdown                                         |
 
 ### On-Chain
 
@@ -90,6 +174,12 @@ All RPCs are unary (single request, single response) unless noted otherwise.
 |------------------|----------------------------------------------------------------------|
 | `OnchainReceive` | Generate a new on-chain funding address                              |
 | `OnchainSend`    | Send to a Bitcoin address (with optional fee rate and send-all mode) |
+| `OnchainBumpFee` | Raise the fee of an unconfirmed outbound on-chain payment using RBF  |
+
+`OnchainBumpFee` replaces a payment's transaction while preserving its payment ID and recipient
+amount. Use the `payment_id` from `ListPayments`. The optional `fee_rate_sat_per_vb` sets the new
+total fee rate in sat/vB; omit it to use an automatic rate. The response contains the replacement
+`txid`. Confirmed, inbound, Lightning, and channel funding payments are not eligible.
 
 ### BOLT11 Payments
 
@@ -97,7 +187,14 @@ All RPCs are unary (single request, single response) unless noted otherwise.
 |-------------------------|-------------------------------------------------------------------|
 | `Bolt11Receive`         | Create an invoice (fixed or variable amount) with automatic claim |
 | `Bolt11Send`            | Pay a BOLT11 invoice (with optional routing config)               |
+| `Bolt11SendProbes`      | Send preflight probes for a BOLT11 invoice                        |
 | `Bolt11SendUnderpaying` | Send part of the amount for a fixed-amount BOLT11 invoice         |
+
+Preflight probes send temporary HTLCs along the paths of the route that would be used to pay and
+update the scorer. They do not make a payment, but can temporarily lock channel liquidity. Probing
+is useful only if the probes have time to settle before the actual payment; otherwise, they may tie
+up liquidity the payment needs. For variable-amount invoices, provide `amount_msat` to probe using
+the intended amount.
 
 > [!NOTE]
 > `Bolt11SendUnderpaying` sends one part of a multi-part payment (MPP) for a fixed-amount
@@ -125,6 +222,8 @@ a channel just-in-time when the invoice is paid.
 |--------------------------------------------|-----------------------------------------------------------|
 | `Bolt11ReceiveViaJitChannel`               | Create a fixed-amount invoice with JIT channel opening    |
 | `Bolt11ReceiveVariableAmountViaJitChannel` | Create a variable-amount invoice with JIT channel opening |
+| `Bolt11ReceiveViaJitChannelForHash`        | Create a fixed-amount invoice with JIT channel opening for a given payment hash (manual claim required) |
+| `Bolt11ReceiveVariableAmountViaJitChannelForHash` | Create a variable-amount invoice with JIT channel opening for a given payment hash (manual claim required) |
 
 ### BOLT12 Offers and Refunds
 
@@ -138,22 +237,36 @@ a channel just-in-time when the invoice is paid.
 
 ### Spontaneous and Unified Send
 
-| RPC               | Description                                                                    |
-|-------------------|--------------------------------------------------------------------------------|
-| `SpontaneousSend` | Send a keysend payment to a node ID                                            |
-| `UnifiedSend`     | Pay a BIP 21 URI, BIP 353 Human-Readable Name, BOLT11 invoice, or BOLT12 offer |
+| RPC                       | Description                                                                    |
+|---------------------------|--------------------------------------------------------------------------------|
+| `SpontaneousSend`         | Send a keysend payment to a node ID                                            |
+| `SpontaneousSendProbes`   | Send preflight probes for a spontaneous payment to a node ID                   |
+| `UnifiedSend`             | Pay a BIP 21 URI, BIP 353 Human-Readable Name, BOLT11 invoice, or BOLT12 offer |
 
 ### Channel Management
 
-| RPC                   | Description                                                            |
-|-----------------------|------------------------------------------------------------------------|
-| `OpenChannel`         | Open a new outbound channel (with optional push amount and fee config) |
-| `CloseChannel`        | Cooperatively close a channel                                          |
-| `ForceCloseChannel`   | Force-close a channel unilaterally                                     |
-| `SpliceIn`            | Add on-chain funds to an existing channel                              |
-| `SpliceOut`           | Remove funds from a channel back on-chain                              |
-| `UpdateChannelConfig` | Update forwarding fees and CLTV expiry delta                           |
-| `ListChannels`        | List all channels with balances and configuration                      |
+| RPC                     | Description                                                            |
+| ----------------------- | ---------------------------------------------------------------------- |
+| `OpenChannel`           | Open a new outbound channel (with optional push amount and fee config) |
+| `CloseChannel`          | Cooperatively close a channel                                          |
+| `ForceCloseChannel`     | Force-close a channel unilaterally                                     |
+| `SpliceIn`              | Add on-chain funds to an existing channel                              |
+| `SpliceOut`             | Remove funds from a channel back on-chain                              |
+| `BumpChannelFundingFee` | Raise the fee of a pending splice transaction                          |
+| `UpdateChannelConfig`   | Update forwarding fees and CLTV expiry delta                           |
+| `ListChannels`          | List all channels with balances and configuration                      |
+
+> [!NOTE]
+> `BumpChannelFundingFee` supports pending splices only. It preserves the splice amount and
+> destination, and LDK Node selects the fee rate. General channel-opening fee bumps and
+> caller-selected splice fee rates are not supported.
+
+Call it on the node that contributed to the splice, using the channel's `user_channel_id` and
+`counterparty_node_id`. A channel with no pending splice returns an error. An empty response means
+the fee bump has started; use [channel events](#event-streaming) to follow its progress.
+
+The automatic increase can be below Bitcoin Core 29's minimum relay fee increase. Check that the
+replacement transaction reaches the mempool; a successful RPC does not guarantee relay or confirmation.
 
 ### Payment History
 
@@ -237,6 +350,18 @@ Use events as notifications. After reconnecting, reconcile recoverable state wit
 `GetPaymentDetails`, `ListPayments`, `ListForwardedPayments`, and `ListChannels`. Some event fields
 cannot be recovered through these APIs.
 
+### Macaroon Management
+
+| RPC | Description |
+|-----|-------------|
+| `CreateMacaroon` | Create a macaroon and return its private hex token in `token` |
+| `ListMacaroons` | List IDs, names, permissions, and caveats, without secrets |
+| `RevokeMacaroon` | Revoke a macaroon by ID |
+| `GetPermissions` | Show the caller's ID, name, usable permissions, and caveats |
+
+The first three RPCs require `macaroons:manage` or `admin`. You can only create or revoke
+tokens whose permissions you have. The last unrestricted admin token cannot be revoked.
+
 ### Metrics
 
 Metrics are served as a plain HTTP GET endpoint (not gRPC):
@@ -258,6 +383,21 @@ optional invoice fields that the proof discloses. Payment history APIs cannot re
 inputs required to create a proof if this event is missed. Save these values before processing
 other events.
 
+With the CLI, `pay --wait` subscribes before sending and prints the full `PaymentSuccessful`
+event on success. Save its JSON output to retain the proof inputs:
+
+```bash
+ldk-server-cli pay --wait "$OFFER" > payment-receipt.json
+ldk-server-cli bolt12-create-payer-proof \
+  "$(jq -r '.payment_id' payment-receipt.json)" \
+  "$(jq -r '.payment_preimage' payment-receipt.json)" \
+  "$(jq -r '.bolt12_invoice' payment-receipt.json)" \
+  --include-offer-description --include-invoice-amount
+```
+
+Run proof creation against the same node that made the payment. The receipt file is saved by
+shell redirection; the CLI does not automatically store it.
+
 The `bolt12_invoice` field is absent for static-invoice payments. These asynchronous payments
 cannot produce payer proofs.
 
@@ -267,7 +407,7 @@ Hodl invoices allow you to inspect and conditionally accept incoming payments:
 
 1. **Subscribe:** Call `SubscribeEvents` before you create or share the invoice. Events are not
    replayed.
-2. **Create the invoice:** Generate a new payment hash. Call `Bolt11ReceiveForHash` with this hash.
+2. **Create the invoice:** Generate a new payment hash. Call `Bolt11ReceiveForHash`, `Bolt11ReceiveViaJitChannelForHash` or `Bolt11ReceiveVariableAmountViaJitChannelForHash` with this hash.
    Never reuse a payment hash. Reuse is unsafe and can cause loss of funds.
 3. **Handle each payment:** Save the payment ID from each `PaymentClaimable` event. A payer can pay
    the same invoice more than once. Each payment has a separate event and payment ID.

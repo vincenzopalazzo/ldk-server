@@ -17,7 +17,8 @@ use clap::Parser;
 use ldk_node::bitcoin::secp256k1::PublicKey;
 use ldk_node::bitcoin::Network;
 use ldk_node::config::{
-	AsyncPaymentsRole, ForwardedPaymentTrackingMode, HRNResolverConfig, HumanReadableNamesConfig,
+	AnchorChannelsConfig, AsyncPaymentsRole, ForwardedPaymentTrackingMode, HRNResolverConfig,
+	HumanReadableNamesConfig,
 };
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::lightning::routing::gossip::NodeAlias;
@@ -78,6 +79,7 @@ pub struct Config {
 	pub probing_config: Option<ProbingConfig>,
 	pub async_payments_role: Option<AsyncPaymentsRole>,
 	pub enable_zero_fee_commitments: bool,
+	pub anchor_per_channel_reserve_sats: u64,
 	pub forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode,
 	pub metrics_enabled: bool,
 	pub poll_metrics_interval: Option<u64>,
@@ -173,6 +175,7 @@ struct ConfigBuilder {
 	probing: Option<ProbingTomlConfig>,
 	async_payments_role: Option<String>,
 	enable_zero_fee_commitments: Option<bool>,
+	anchor_per_channel_reserve_sats: Option<u64>,
 	forwarded_payment_tracking_mode: Option<String>,
 	metrics_enabled: Option<bool>,
 	poll_metrics_interval: Option<u64>,
@@ -199,6 +202,8 @@ impl ConfigBuilder {
 				node.async_payments_role.or(self.async_payments_role.clone());
 			self.enable_zero_fee_commitments =
 				node.enable_zero_fee_commitments.or(self.enable_zero_fee_commitments);
+			self.anchor_per_channel_reserve_sats =
+				node.anchor_per_channel_reserve_sats.or(self.anchor_per_channel_reserve_sats);
 			self.forwarded_payment_tracking_mode = node
 				.forwarded_payment_tracking_mode
 				.or(self.forwarded_payment_tracking_mode.clone());
@@ -355,6 +360,10 @@ impl ConfigBuilder {
 			self.enable_zero_fee_commitments = Some(enable_zero_fee_commitments);
 		}
 
+		if let Some(anchor_per_channel_reserve_sats) = args.node_anchor_per_channel_reserve_sats {
+			self.anchor_per_channel_reserve_sats = Some(anchor_per_channel_reserve_sats);
+		}
+
 		if let Some(mode) = &args.node_forwarded_payment_tracking_mode {
 			self.forwarded_payment_tracking_mode = Some(mode.clone());
 		}
@@ -407,6 +416,14 @@ impl ConfigBuilder {
 
 		if let Some(tor_proxy_address) = &args.tor_proxy_address {
 			self.tor_proxy_address = Some(tor_proxy_address.clone());
+		}
+
+		if let Some(log_level) = &args.log_level {
+			self.log_level = Some(log_level.clone());
+		}
+
+		if let Some(log_file) = &args.log_file {
+			self.log_file_path = Some(log_file.clone());
 		}
 
 		if let Some(log_max_size_mb) = args.log_max_size_mb {
@@ -578,9 +595,9 @@ impl ConfigBuilder {
 
 		let log_max_size_bytes =
 			self.log_max_size_mb.unwrap_or(DEFAULT_LOG_MAX_SIZE_MB) * 1024 * 1024;
-		let log_rotation_interval_secs =
-			self.log_rotation_interval_hours.unwrap_or(DEFAULT_LOG_ROTATION_INTERVAL_HOURS)
-				* 60 * 60;
+		let log_rotation_interval_hours =
+			self.log_rotation_interval_hours.unwrap_or(DEFAULT_LOG_ROTATION_INTERVAL_HOURS);
+		let log_rotation_interval_secs = log_rotation_interval_hours * 60 * 60;
 		let log_max_files = self.log_max_files.unwrap_or(DEFAULT_LOG_MAX_FILES);
 		let log_to_file = self.log_to_file.unwrap_or(true);
 
@@ -738,6 +755,9 @@ impl ConfigBuilder {
 			probing_config,
 			async_payments_role,
 			enable_zero_fee_commitments: self.enable_zero_fee_commitments.unwrap_or(false),
+			anchor_per_channel_reserve_sats: self
+				.anchor_per_channel_reserve_sats
+				.unwrap_or(AnchorChannelsConfig::default().per_channel_reserve_sats),
 			forwarded_payment_tracking_mode,
 			metrics_enabled,
 			poll_metrics_interval,
@@ -778,6 +798,7 @@ struct NodeConfig {
 	pathfinding_scores_source_url: Option<String>,
 	async_payments_role: Option<String>,
 	enable_zero_fee_commitments: Option<bool>,
+	anchor_per_channel_reserve_sats: Option<u64>,
 	forwarded_payment_tracking_mode: Option<String>,
 	rgs_server_url: Option<String>,
 }
@@ -1194,6 +1215,20 @@ pub struct ArgsConfig {
 
 	#[arg(
 		long,
+		env = "LDK_SERVER_LOG_LEVEL",
+		help = "The log level (Error, Warn, Info, Debug, Trace). Defaults to Debug."
+	)]
+	log_level: Option<String>,
+
+	#[arg(
+		long,
+		env = "LDK_SERVER_LOG_FILE",
+		help = "The path of the log file. Defaults to `ldk-server.log` in the network's storage directory."
+	)]
+	log_file: Option<String>,
+
+	#[arg(
+		long,
 		env = "LDK_SERVER_LOG_MAX_SIZE_MB",
 		help = "The maximum size of the log file in MB before rotation. Defaults to 50MB."
 	)]
@@ -1293,7 +1328,7 @@ pub struct ArgsConfig {
 	#[arg(
 		long,
 		env = "LDK_SERVER_STORAGE_POSTGRES_CERTIFICATE_PATH",
-		help = "Optional path to a PEM-encoded CA certificate for TLS PostgreSQL connections."
+		help = "Path to a PEM-encoded CA certificate required to enable PostgreSQL TLS. If omitted, the default sslmode=prefer uses plaintext and sslmode=require fails to connect."
 	)]
 	storage_postgres_certificate_path: Option<String>,
 
@@ -1317,6 +1352,13 @@ pub struct ArgsConfig {
 		help = "Whether to enable zero-fee commitment channels. Defaults to false."
 	)]
 	node_enable_zero_fee_commitments: Option<bool>,
+
+	#[arg(
+		long,
+		env = "LDK_SERVER_NODE_ANCHOR_PER_CHANNEL_RESERVE_SATS",
+		help = "On-chain reserve in satoshis that LDK keeps available to fee-bump anchor channels. Defaults to 25000. Set to 0 to accept inbound anchor channels without any on-chain balance, at the risk of being unable to urgently close a channel while the wallet is unfunded."
+	)]
+	node_anchor_per_channel_reserve_sats: Option<u64>,
 
 	#[arg(
 		long,
@@ -1488,7 +1530,8 @@ fn parse_host_port(addr: &str) -> io::Result<(String, u16)> {
 
 #[cfg(test)]
 mod tests {
-	use std::{fs, str::FromStr};
+	use std::fs;
+	use std::str::FromStr;
 
 	use clap::Parser;
 	use ldk_node::bitcoin::secp256k1::PublicKey;
@@ -1507,6 +1550,7 @@ mod tests {
 				rgs_server_url = "https://rapidsync.lightningdevkit.org/snapshot/v2/"
 				async_payments_role = "client"
 				enable_zero_fee_commitments = true
+				anchor_per_channel_reserve_sats = 50000
 
 				[tls]
 				cert_path = "/path/to/tls.crt"
@@ -1573,6 +1617,7 @@ mod tests {
 			pathfinding_scores_source_url: Some(String::from("https://example.com/")),
 			node_async_payments_role: Some(String::from("server")),
 			node_enable_zero_fee_commitments: Some(false),
+			node_anchor_per_channel_reserve_sats: Some(10000),
 			node_forwarded_payment_tracking_mode: None,
 			probing_strategy: None,
 			probing_top_node_count: None,
@@ -1586,6 +1631,8 @@ mod tests {
 			metrics_username: None,
 			metrics_password: None,
 			tor_proxy_address: None,
+			log_level: Some(String::from("info")),
+			log_file: Some(String::from("/tmp_cli/ldk-server.log")),
 			log_to_file: Some(true),
 			log_max_size_mb: Some(50),
 			log_rotation_interval_hours: Some(24),
@@ -1615,6 +1662,7 @@ mod tests {
 			pathfinding_scores_source_url: None,
 			node_async_payments_role: None,
 			node_enable_zero_fee_commitments: None,
+			node_anchor_per_channel_reserve_sats: None,
 			node_forwarded_payment_tracking_mode: None,
 			probing_strategy: None,
 			probing_top_node_count: None,
@@ -1628,6 +1676,8 @@ mod tests {
 			metrics_username: None,
 			metrics_password: None,
 			tor_proxy_address: None,
+			log_level: None,
+			log_file: None,
 			log_to_file: Some(true),
 			log_max_size_mb: None,
 			log_rotation_interval_hours: None,
@@ -1735,6 +1785,7 @@ mod tests {
 			probing_config: None,
 			async_payments_role: Some(AsyncPaymentsRole::Client),
 			enable_zero_fee_commitments: true,
+			anchor_per_channel_reserve_sats: 50000,
 			forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
 			metrics_enabled: false,
 			poll_metrics_interval: None,
@@ -1763,6 +1814,10 @@ mod tests {
 		assert_eq!(config.pathfinding_scores_source_url, expected.pathfinding_scores_source_url);
 		assert!(matches!(config.async_payments_role, Some(AsyncPaymentsRole::Client)));
 		assert_eq!(config.enable_zero_fee_commitments, expected.enable_zero_fee_commitments);
+		assert_eq!(
+			config.anchor_per_channel_reserve_sats,
+			expected.anchor_per_channel_reserve_sats
+		);
 		assert_eq!(
 			config.forwarded_payment_tracking_mode,
 			expected.forwarded_payment_tracking_mode
@@ -2320,7 +2375,7 @@ mod tests {
 			r#"
 			[node]
 			network = "regtest"
-			
+
 			[bitcoind]
 			rpc_address = "127.0.0.1:8332"
 			rpc_user = "bitcoind-testuser"
@@ -2706,12 +2761,13 @@ mod tests {
 			rgs_server_url: None,
 			lsps_client_config: None,
 			lsps2_service_config: None,
-			log_level: LevelFilter::Trace,
-			log_file_path: Some("/var/log/ldk-server.log".to_string()),
+			log_level: LevelFilter::Info,
+			log_file_path: Some("/tmp_cli/ldk-server.log".to_string()),
 			pathfinding_scores_source_url: Some("https://example.com/".to_string()),
 			probing_config: None,
 			async_payments_role: Some(AsyncPaymentsRole::Server),
 			enable_zero_fee_commitments: false,
+			anchor_per_channel_reserve_sats: 10000,
 			forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
 			metrics_enabled: false,
 			poll_metrics_interval: None,
@@ -2738,6 +2794,10 @@ mod tests {
 		assert!(matches!(config.async_payments_role, Some(AsyncPaymentsRole::Server)));
 		assert_eq!(config.enable_zero_fee_commitments, expected.enable_zero_fee_commitments);
 		assert_eq!(
+			config.anchor_per_channel_reserve_sats,
+			expected.anchor_per_channel_reserve_sats
+		);
+		assert_eq!(
 			config.forwarded_payment_tracking_mode,
 			expected.forwarded_payment_tracking_mode
 		);
@@ -2747,6 +2807,8 @@ mod tests {
 		assert_eq!(config.log_rotation_interval_secs, expected.log_rotation_interval_secs);
 		assert_eq!(config.log_max_files, expected.log_max_files);
 		assert_eq!(config.log_to_file, expected.log_to_file);
+		assert_eq!(config.log_level, expected.log_level);
+		assert_eq!(config.log_file_path, expected.log_file_path);
 	}
 
 	#[test]
@@ -2838,12 +2900,13 @@ mod tests {
 				client_trusts_lsp: true,
 				disable_client_reserve: false,
 			}),
-			log_level: LevelFilter::Trace,
-			log_file_path: Some("/var/log/ldk-server.log".to_string()),
+			log_level: LevelFilter::Info,
+			log_file_path: Some("/tmp_cli/ldk-server.log".to_string()),
 			pathfinding_scores_source_url: Some("https://example.com/".to_string()),
 			probing_config: None,
 			async_payments_role: Some(AsyncPaymentsRole::Server),
 			enable_zero_fee_commitments: false,
+			anchor_per_channel_reserve_sats: 10000,
 			forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
 			metrics_enabled: false,
 			poll_metrics_interval: None,
@@ -2874,11 +2937,27 @@ mod tests {
 		assert!(matches!(config.async_payments_role, Some(AsyncPaymentsRole::Server)));
 		assert_eq!(config.enable_zero_fee_commitments, expected.enable_zero_fee_commitments);
 		assert_eq!(
+			config.anchor_per_channel_reserve_sats,
+			expected.anchor_per_channel_reserve_sats
+		);
+		assert_eq!(
 			config.forwarded_payment_tracking_mode,
 			expected.forwarded_payment_tracking_mode
 		);
 		assert_eq!(config.metrics_enabled, expected.metrics_enabled);
 		assert_eq!(config.tor_config, expected.tor_config);
+		assert_eq!(config.log_level, expected.log_level);
+		assert_eq!(config.log_file_path, expected.log_file_path);
+	}
+
+	#[test]
+	#[cfg(not(feature = "experimental-lsps2-support"))]
+	fn test_invalid_log_level_in_args_config() {
+		let mut args_config = default_args_config();
+		args_config.log_level = Some(String::from("verbose"));
+		let err = load_config(&args_config).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+		assert!(err.to_string().starts_with("Invalid log level configured"));
 	}
 
 	#[test]
@@ -3364,6 +3443,52 @@ mod tests {
 
 			assert_eq!(args_config.node_enable_zero_fee_commitments, Some(expected));
 		}
+	}
+
+	#[test]
+	fn test_accepts_anchor_per_channel_reserve_arg() {
+		for value in ["0", "25000"] {
+			let args_config = ArgsConfig::try_parse_from([
+				"ldk-server",
+				"--node-anchor-per-channel-reserve-sats",
+				value,
+			])
+			.unwrap();
+
+			assert_eq!(
+				args_config.node_anchor_per_channel_reserve_sats,
+				Some(value.parse::<u64>().unwrap())
+			);
+		}
+	}
+
+	#[test]
+	fn test_anchor_per_channel_reserve_defaults_to_25k_sats() {
+		let storage_path = std::env::temp_dir();
+		let config_file_name = "test_anchor_per_channel_reserve_defaults_to_25k_sats.toml";
+
+		let toml_config = format!(
+			r#"
+			[node]
+			network = "regtest"
+
+			[bitcoind]
+			rpc_address = "127.0.0.1:8332"
+			rpc_user = "bitcoind-testuser"
+			rpc_password = "bitcoind-testpassword"
+			{}
+			"#,
+			lsps2_service_config_for_feature()
+		);
+
+		fs::write(storage_path.join(config_file_name), toml_config).unwrap();
+
+		let mut args_config = empty_args_config();
+		args_config.config_file =
+			Some(storage_path.join(config_file_name).to_string_lossy().to_string());
+
+		let config = load_config(&args_config).unwrap();
+		assert_eq!(config.anchor_per_channel_reserve_sats, 25_000);
 	}
 
 	#[test]

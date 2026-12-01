@@ -8,36 +8,45 @@
 // licenses.
 
 use std::collections::HashMap;
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use e2e_tests::{
-	find_available_port, mine_and_sync, run_cli, run_cli_raw, run_cli_with_config,
-	setup_funded_channel, wait_for_event, wait_for_onchain_balance, wait_for_usable_channel,
-	LdkServerConfig, LdkServerHandle, TestBitcoind, TestConfigBuilder,
+	assert_replacement, close_channel, find_available_port, list_payments, mine_and_sync,
+	payment_for_tx, run_cli, run_cli_output, run_cli_raw, run_cli_with_config, send_bolt11_payment,
+	setup_funded_channel, splice_txid, wait_for_channels, wait_for_event, wait_for_gossip,
+	wait_for_onchain_balance, wait_for_settled_balance, wait_for_transaction,
+	wait_for_usable_channel, wait_for_wallet_sync, LdkServerConfig, LdkServerHandle, TestBitcoind,
+	TestConfigBuilder,
 };
 use hex_conservative::{DisplayHex, FromHex};
 use ldk_node::bitcoin::hashes::{sha256, Hash};
+use ldk_node::bitcoin::Amount;
 use ldk_node::lightning::ln::msgs::SocketAddress;
 use ldk_node::lightning::offers::offer::Offer;
 use ldk_node::lightning::offers::refund::Refund;
 use ldk_node::lightning_invoice::Bolt11Invoice;
-use ldk_server_client::error::LdkServerErrorCode::InvalidRequestError;
+use ldk_server_client::error::LdkServerErrorCode::{InvalidRequestError, LightningError};
 use ldk_server_client::ldk_server_grpc::api::{
-	open_channel_request, Bolt11ClaimForIdRequest, Bolt11FailForIdRequest, Bolt11ReceiveRequest,
-	Bolt12ReceiveRequest, GetBalancesRequest, GetChannelForwardingStatsRequest,
-	GetForwardedPaymentDetailsRequest, ListChannelForwardingStatsRequest,
-	ListChannelPairForwardingStatsRequest, ListForwardedPaymentsRequest, OnchainReceiveRequest,
-	OpenChannelRequest,
+	onchain_send_request, open_channel_request, Bolt11ClaimForIdRequest, Bolt11FailForIdRequest,
+	Bolt11ReceiveRequest, Bolt11SendProbesRequest, Bolt11SendRequest, Bolt12ReceiveRequest,
+	BumpChannelFundingFeeRequest, GetChannelForwardingStatsRequest,
+	GetForwardedPaymentDetailsRequest, GetPaymentDetailsRequest, ListChannelForwardingStatsRequest,
+	ListChannelPairForwardingStatsRequest, ListChannelsRequest, ListForwardedPaymentsRequest,
+	OnchainBumpFeeRequest, OnchainReceiveRequest, OnchainSendRequest, OpenChannelRequest,
+	SpontaneousSendProbesRequest,
 };
 use ldk_server_client::ldk_server_grpc::events::event_envelope::Event;
 use ldk_server_client::ldk_server_grpc::events::{
 	ChannelClosureInitiator, ChannelState, ChannelStateChangeReasonKind, PaymentFailureReason,
 };
 use ldk_server_client::ldk_server_grpc::types::{
-	bolt11_invoice_description, Bolt11InvoiceDescription, ChannelShutdownState, ReserveType,
+	bolt11_invoice_description, Bolt11InvoiceDescription, ChannelShutdownState, PaymentDirection,
+	ReserveType,
 };
 use ldk_server_grpc::types::payment_kind;
+use serde_json::json;
 
 #[tokio::test]
 async fn test_cli_get_node_info() {
@@ -47,6 +56,11 @@ async fn test_cli_get_node_info() {
 	let output = run_cli(&server, &["get-node-info"]);
 	assert!(output.get("node_id").is_some());
 	assert_eq!(output["node_id"], server.node_id());
+	let version = output["version"].as_str().expect("version");
+	assert!(
+		version.contains('(') && version.contains(')'),
+		"version should match `ldk-server --version` (`<cargo version> (<git commit>)`), got {version}"
+	);
 
 	// Ensure clients can inspect advertised node capabilities from get-node-info.
 	let keysend = &output["features"]["55"];
@@ -317,13 +331,25 @@ async fn test_cli_bolt12_receive() {
 	// BOLT12 offers need announced channels for blinded reply paths
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
-	let output = run_cli(&server_a, &["bolt12-receive", "test offer"]);
+	let output = run_cli(&server_a, &["bolt12-receive", "-d", "test offer"]);
 	let offer_str = output["offer"].as_str().unwrap();
 	assert!(offer_str.starts_with("lno"), "Expected lno prefix, got: {}", offer_str);
 
 	let offer: Offer = offer_str.parse().unwrap();
 	let offer_id = <[u8; 32]>::from_hex(output["offer_id"].as_str().unwrap()).unwrap();
 	assert_eq!(offer.id().0, offer_id);
+
+	let error = server_a
+		.client()
+		.bolt12_receive(Bolt12ReceiveRequest {
+			description: "variable amount".to_string(),
+			amount_msat: None,
+			expiry_secs: None,
+			quantity: Some(3),
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error.error_code, InvalidRequestError);
 }
 
 #[tokio::test]
@@ -335,7 +361,7 @@ async fn test_cli_decode_offer() {
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
 	// Create a BOLT12 offer with known parameters
-	let output = run_cli(&server_a, &["bolt12-receive", "decode offer test"]);
+	let output = run_cli(&server_a, &["bolt12-receive", "-d", "decode offer test"]);
 	let offer_str = output["offer"].as_str().unwrap();
 
 	// Decode it
@@ -366,21 +392,21 @@ async fn test_cli_decode_offer() {
 	assert!(decoded.get("amount").is_none() || decoded["amount"].is_null());
 
 	// Test a fixed-amount offer
-	let output_fixed = run_cli(&server_a, &["bolt12-receive", "fixed amount", "50000sat"]);
+	let output_fixed = run_cli(&server_a, &["bolt12-receive", "50000sat", "-d", "fixed amount"]);
 	let decoded_fixed =
 		run_cli(&server_a, &["decode-offer", output_fixed["offer"].as_str().unwrap()]);
 	assert_eq!(decoded_fixed["amount"]["amount"]["bitcoin_amount_msats"], 50_000_000);
 
 	// Test that ANSI escape sequences cannot reach the terminal via CLI output.
 	let desc_with_ansi = "offer\x1b[31m RED \x1b[0m";
-	let output_ansi = run_cli(&server_a, &["bolt12-receive", desc_with_ansi]);
+	let output_ansi = run_cli(&server_a, &["bolt12-receive", "-d", desc_with_ansi]);
 	let raw_decoded =
 		run_cli_raw(&server_a, &["decode-offer", output_ansi["offer"].as_str().unwrap()]);
 	assert!(!raw_decoded.contains('\x1b'), "Raw CLI output must not contain ANSI escape bytes");
 
 	// Test that Unicode bidi override characters in the description are escaped
 	let desc_with_bidi = "offer\u{202E}evil";
-	let output_bidi = run_cli(&server_a, &["bolt12-receive", desc_with_bidi]);
+	let output_bidi = run_cli(&server_a, &["bolt12-receive", "-d", desc_with_bidi]);
 	let raw_bidi =
 		run_cli_raw(&server_a, &["decode-offer", output_bidi["offer"].as_str().unwrap()]);
 	// LDK exposes offer descriptions through PrintableString, which may replace
@@ -406,6 +432,20 @@ async fn test_cli_onchain_send() {
 	let recv_output = run_cli(&server, &["onchain-receive"]);
 	let dest_addr = recv_output["address"].as_str().unwrap();
 
+	for rate in [0, u64::MAX / 250 + 1, u64::MAX] {
+		let error = server
+			.client()
+			.onchain_send(OnchainSendRequest {
+				address: dest_addr.into(),
+				amount: Some(onchain_send_request::Amount::AmountSats(50_000)),
+				fee_rate_sat_per_vb: Some(rate),
+			})
+			.await
+			.unwrap_err();
+		assert_eq!(error.error_code, InvalidRequestError);
+		assert_eq!(error.message, ldk_node::NodeError::InvalidFeeRate.to_string());
+	}
+
 	let output = run_cli(&server, &["onchain-send", dest_addr, "50000sat"]);
 	assert!(!output["txid"].as_str().unwrap().is_empty());
 }
@@ -421,29 +461,183 @@ async fn test_cli_onchain_send_all() {
 	mine_and_sync(&bitcoind, &[&server], 6).await;
 	wait_for_onchain_balance(server.client(), Duration::from_secs(30)).await;
 
-	let balances_before = server.client().get_balances(GetBalancesRequest {}).await.unwrap();
-
 	let address = bitcoind.bitcoind.client.new_address().unwrap().to_string();
 	let output = run_cli(&server, &["onchain-send", &address, "all"]);
 	assert!(!output["txid"].as_str().unwrap().is_empty());
 
 	mine_and_sync(&bitcoind, &[&server], 6).await;
 
-	let timeout = Duration::from_secs(30);
-	let start = std::time::Instant::now();
-	let balances = loop {
-		let balances = server.client().get_balances(GetBalancesRequest {}).await.unwrap();
-		if balances.total_onchain_balance_sats != balances_before.total_onchain_balance_sats {
-			break balances;
-		}
-		if start.elapsed() > timeout {
-			panic!("Timed out waiting for on-chain balance to change");
-		}
-		tokio::time::sleep(Duration::from_millis(500)).await;
-	};
+	wait_for_settled_balance(&server, 0, Duration::from_secs(30)).await;
+}
 
-	assert_eq!(balances.spendable_onchain_balance_sats, 0);
-	assert_eq!(balances.total_onchain_balance_sats, 0);
+#[tokio::test]
+async fn test_onchain_fee_bump_client_cli() {
+	let bitcoind = TestBitcoind::new();
+	let server = LdkServerHandle::start(&bitcoind).await;
+	let address = server.client().onchain_receive(OnchainReceiveRequest {}).await.unwrap().address;
+	bitcoind.fund_address(&address, 1.0);
+	mine_and_sync(&bitcoind, &[&server], 6).await;
+	wait_for_onchain_balance(server.client(), Duration::from_secs(30)).await;
+	let destination = bitcoind.bitcoind.client.new_address().unwrap().to_string();
+	let amount = Amount::from_sat(50_000);
+	let original = server
+		.client()
+		.onchain_send(OnchainSendRequest {
+			address: destination.clone(),
+			amount: Some(onchain_send_request::Amount::AmountSats(amount.to_sat())),
+			fee_rate_sat_per_vb: Some(2),
+		})
+		.await
+		.unwrap()
+		.txid;
+	wait_for_transaction(&bitcoind, &original).await;
+	let payment = payment_for_tx(&server, &original).await;
+	assert_ne!(payment.payment_id, original, "payment IDs use a different byte order");
+
+	// A rate below the original must fail instead of selecting an automatic rate.
+	let error = server
+		.client()
+		.onchain_bump_fee(OnchainBumpFeeRequest {
+			payment_id: payment.payment_id.clone(),
+			fee_rate_sat_per_vb: Some(1),
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error.error_code, InvalidRequestError);
+
+	let replacement = server
+		.client()
+		.onchain_bump_fee(OnchainBumpFeeRequest {
+			payment_id: payment.payment_id.clone(),
+			fee_rate_sat_per_vb: Some(5),
+		})
+		.await
+		.unwrap()
+		.txid;
+	assert_replacement(&bitcoind, &original, &replacement, &destination, amount).await;
+	wait_for_wallet_sync(&server).await;
+	let cli =
+		run_cli(&server, &["onchain-bump-fee", &payment.payment_id, "--fee-rate-sat-per-vb", "10"]);
+	let cli_txid = cli["txid"].as_str().unwrap();
+	assert_replacement(&bitcoind, &replacement, cli_txid, &destination, amount).await;
+	let updated = payment_for_tx(&server, cli_txid).await;
+	assert_eq!(updated.payment_id, payment.payment_id);
+	assert_eq!(updated.amount_msat, Some(amount.to_sat() * 1000));
+	assert!(updated.fee_paid_msat > payment.fee_paid_msat);
+
+	mine_and_sync(&bitcoind, &[&server], 6).await;
+	// Wait for wallet confirmation, which can follow the Lightning tip update.
+	tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			let details = server
+				.client()
+				.get_payment_details(GetPaymentDetailsRequest {
+					payment_id: payment.payment_id.clone(),
+				})
+				.await
+				.unwrap()
+				.payment
+				.unwrap();
+			if let Some(payment_kind::Kind::Onchain(onchain)) =
+				details.kind.and_then(|kind| kind.kind)
+			{
+				if matches!(
+					onchain.status.and_then(|status| status.status),
+					Some(ldk_server_grpc::types::confirmation_status::Status::Confirmed(_))
+				) {
+					break;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.unwrap();
+	let error = server
+		.client()
+		.onchain_bump_fee(OnchainBumpFeeRequest {
+			payment_id: payment.payment_id,
+			fee_rate_sat_per_vb: Some(20),
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error.error_code, InvalidRequestError);
+}
+
+#[tokio::test]
+async fn test_onchain_fee_bump_invalid_requests_and_ineligible_payments() {
+	let bitcoind = TestBitcoind::new();
+	let server = LdkServerHandle::start(&bitcoind).await;
+	for id in [String::new(), "ab".repeat(31), "ab".repeat(33), "zz".repeat(32), "00".repeat(32)] {
+		let error = server
+			.client()
+			.onchain_bump_fee(OnchainBumpFeeRequest { payment_id: id, fee_rate_sat_per_vb: None })
+			.await
+			.unwrap_err();
+		assert_eq!(error.error_code, InvalidRequestError);
+	}
+	for rate in [0, u64::MAX / 250 + 1, u64::MAX] {
+		let error = server
+			.client()
+			.onchain_bump_fee(OnchainBumpFeeRequest {
+				payment_id: "00".repeat(32),
+				fee_rate_sat_per_vb: Some(rate),
+			})
+			.await
+			.unwrap_err();
+		assert_eq!(error.error_code, InvalidRequestError);
+		assert_eq!(error.message, ldk_node::NodeError::InvalidFeeRate.to_string());
+	}
+
+	let peer = LdkServerHandle::start(&bitcoind).await;
+	let invoice = peer
+		.client()
+		.bolt11_receive(Bolt11ReceiveRequest {
+			amount_msat: Some(100_000),
+			expiry_secs: 3600,
+			..Default::default()
+		})
+		.await
+		.unwrap()
+		.invoice;
+	// A failed send with no route still records an outbound Lightning payment.
+	let _ = server.client().bolt11_send(Bolt11SendRequest { invoice, ..Default::default() }).await;
+
+	let payments = list_payments(&server).await;
+	let lightning = payments
+		.iter()
+		.find(|p| {
+			matches!(
+				p.kind.as_ref().and_then(|k| k.kind.as_ref()),
+				Some(payment_kind::Kind::Bolt11(_))
+			)
+		})
+		.unwrap();
+	let error = server
+		.client()
+		.onchain_bump_fee(OnchainBumpFeeRequest {
+			payment_id: lightning.payment_id.clone(),
+			fee_rate_sat_per_vb: None,
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error.error_code, InvalidRequestError);
+
+	let address = server.client().onchain_receive(OnchainReceiveRequest {}).await.unwrap().address;
+	// Leave the incoming payment unconfirmed to exercise the direction guard.
+	let txid: String =
+		bitcoind.bitcoind.client.call("sendtoaddress", &[json!(address), json!(0.1)]).unwrap();
+	let incoming = payment_for_tx(&server, &txid).await;
+	assert_eq!(incoming.direction, PaymentDirection::Inbound as i32);
+	let error = server
+		.client()
+		.onchain_bump_fee(OnchainBumpFeeRequest {
+			payment_id: incoming.payment_id,
+			fee_rate_sat_per_vb: None,
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error.error_code, InvalidRequestError);
 }
 
 #[tokio::test]
@@ -483,7 +677,7 @@ async fn test_cli_list_peers() {
 
 // === CLI tests: Group 4 — Two-node with channel ===
 
-async fn open_channel_via_cli(channel_amount: &str) {
+async fn open_channel_via_cli(channel_amount: &str, extra_args: &[&str]) -> serde_json::Value {
 	let bitcoind = TestBitcoind::new();
 	let server_a = LdkServerHandle::start(&bitcoind).await;
 	let server_b = LdkServerHandle::start(&bitcoind).await;
@@ -499,21 +693,77 @@ async fn open_channel_via_cli(channel_amount: &str) {
 
 	// Open channel via CLI
 	let addr = format!("127.0.0.1:{}", server_b.p2p_port);
-	let output = run_cli(
-		&server_a,
-		&["open-channel", server_b.node_id(), &addr, channel_amount, "--announce-channel"],
-	);
+	let mut args =
+		vec!["open-channel", server_b.node_id(), &addr, channel_amount, "--announce-channel"];
+	args.extend(extra_args);
+	let output = run_cli(&server_a, &args);
 	assert!(!output["user_channel_id"].as_str().unwrap().is_empty());
+	output
 }
 
 #[tokio::test]
 async fn test_cli_open_channel() {
-	open_channel_via_cli("100000sat").await;
+	open_channel_via_cli("100000sat", &[]).await;
 }
 
 #[tokio::test]
 async fn test_cli_open_channel_with_all() {
-	open_channel_via_cli("all").await;
+	open_channel_via_cli("all", &[]).await;
+}
+
+#[tokio::test]
+async fn test_cli_open_channel_with_wait() {
+	let output = open_channel_via_cli("100000sat", &["--wait", "--wait-timeout", "60"]).await;
+
+	// `--wait` prints the `ChannelStateChanged` event once the funding transaction is broadcast.
+	assert!(!output["channel_id"].as_str().unwrap().is_empty());
+	let funding_txo = output["funding_txo"].as_str().unwrap();
+	let (txid, vout) = funding_txo.split_once(':').unwrap();
+	assert_eq!(txid.len(), 64);
+	vout.parse::<u32>().unwrap();
+}
+
+#[tokio::test]
+async fn test_cli_open_channel_with_wait_rejected() {
+	let bitcoind = TestBitcoind::new();
+	let server_a = LdkServerHandle::start(&bitcoind).await;
+	let server_b = LdkServerHandle::start(&bitcoind).await;
+
+	// Only fund server_a. ldk-node rejects inbound anchor channels when it lacks the on-chain
+	// reserve, so server_b turns the open down.
+	let addr_a = server_a.client().onchain_receive(OnchainReceiveRequest {}).await.unwrap().address;
+	bitcoind.fund_address(&addr_a, 1.0);
+	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
+	wait_for_onchain_balance(server_a.client(), Duration::from_secs(30)).await;
+
+	let addr = format!("127.0.0.1:{}", server_b.p2p_port);
+	let output = run_cli_output(
+		&server_a,
+		&[
+			"open-channel",
+			server_b.node_id(),
+			&addr,
+			"100000sat",
+			// `--disable-counterparty-reserve` keeps the rejection visible. Without it, LDK retries the
+			// rejected open as a non-anchor channel, which needs no on-chain anchor reserve, and server_b
+			// accepts. LDK won't make a channel with no channel reserve non-anchor, so the open fails.
+			"--disable-counterparty-reserve",
+			"--wait",
+			"--wait-timeout",
+			"60",
+		],
+	);
+	let stdout = String::from_utf8(output.stdout).unwrap();
+	let stderr = String::from_utf8(output.stderr).unwrap();
+	// Check that the CLI exits with code 2 (`EXIT_WAIT_FAILED`), meaning the open failed.
+	assert_eq!(output.status.code(), Some(2), "stdout: {stdout}\nstderr: {stderr}");
+
+	// The `ChannelStateChanged` event is printed to stdout so scripts can read the reason.
+	let event: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+	assert!(!event["user_channel_id"].as_str().unwrap().is_empty());
+	let message = event["reason"]["message"].as_str().unwrap();
+	assert!(message.contains("Channel request rejected"), "unexpected reason: {message}");
+	assert!(stderr.contains("Channel request rejected"), "stderr: {stderr}");
 }
 
 #[tokio::test]
@@ -632,7 +882,7 @@ async fn test_subscribe_events_channel_state_lifecycle_pending_ready_closed() {
 	assert!(ready_b.reason.is_none());
 	assert_eq!(ready_b.closure_initiator, ChannelClosureInitiator::Unspecified as i32);
 
-	run_cli(&server_a, &["close-channel", &open_resp.user_channel_id, server_b.node_id()]);
+	close_channel(&server_a, &server_b, &open_resp.user_channel_id).await;
 	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
 
 	let closed_a = wait_for_event(&mut events_a, |e| {
@@ -690,6 +940,9 @@ async fn test_subscribe_events_channel_state_lifecycle_pending_ready_force_close
 	let bitcoind = TestBitcoind::new();
 	let server_a = LdkServerHandle::start(&bitcoind).await;
 	let server_b = LdkServerHandle::start(&bitcoind).await;
+	// Keep the peer connection alive when the target channel closes. LDK Node otherwise
+	// reconnects after closing the last channel, racing delivery of the force-close error.
+	let remaining_channel_id = setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
 	let addr_a = server_a.client().onchain_receive(OnchainReceiveRequest {}).await.unwrap().address;
 	let addr_b = server_b.client().onchain_receive(OnchainReceiveRequest {}).await.unwrap().address;
@@ -759,8 +1012,11 @@ async fn test_subscribe_events_channel_state_lifecycle_pending_ready_force_close
 	assert!(pending_b.reason.is_none());
 	assert_eq!(pending_b.closure_initiator, ChannelClosureInitiator::Unspecified as i32);
 
+	let (funding_txid, _) = pending_a.funding_txo.as_ref().unwrap().split_once(':').unwrap();
+	wait_for_transaction(&bitcoind, funding_txid).await;
 	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
-	wait_for_usable_channel(server_a.client(), &bitcoind, Duration::from_secs(60)).await;
+	wait_for_channels(&server_a, 2, Duration::from_secs(60)).await;
+	wait_for_channels(&server_b, 2, Duration::from_secs(60)).await;
 
 	let ready_a = wait_for_event(&mut events_a, |e| {
 		matches!(
@@ -802,7 +1058,7 @@ async fn test_subscribe_events_channel_state_lifecycle_pending_ready_force_close
 	assert_eq!(ready_b.closure_initiator, ChannelClosureInitiator::Unspecified as i32);
 
 	run_cli(&server_a, &["force-close-channel", &open_resp.user_channel_id, server_b.node_id()]);
-	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
+	// Observe the peer notification before mining, so an on-chain close cannot win the race.
 
 	let closed_a = wait_for_event(&mut events_a, |e| {
 		matches!(
@@ -850,6 +1106,11 @@ async fn test_subscribe_events_channel_state_lifecycle_pending_ready_force_close
 		Some(ChannelStateChangeReasonKind::CounterpartyForceClosed)
 	);
 	assert_eq!(closed_b.closure_initiator, ChannelClosureInitiator::Remote as i32);
+	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
+	let remaining_a = wait_for_channels(&server_a, 1, Duration::from_secs(60)).await;
+	let remaining_b = wait_for_channels(&server_b, 1, Duration::from_secs(60)).await;
+	assert_eq!(remaining_a[0].user_channel_id, remaining_channel_id);
+	assert_eq!(remaining_a[0].channel_id, remaining_b[0].channel_id);
 }
 
 #[tokio::test]
@@ -954,6 +1215,66 @@ async fn test_cli_bolt11_send() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_payment_preflight_probes() {
+	let bitcoind = TestBitcoind::new();
+	let server_a = LdkServerHandle::start(&bitcoind).await;
+	let server_b = LdkServerHandle::start(&bitcoind).await;
+	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
+
+	let fixed_invoice = server_b
+		.client()
+		.bolt11_receive(Bolt11ReceiveRequest {
+			amount_msat: Some(10_000_000),
+			description: None,
+			expiry_secs: 3600,
+		})
+		.await
+		.unwrap();
+	let variable_invoice = server_b
+		.client()
+		.bolt11_receive(Bolt11ReceiveRequest {
+			amount_msat: None,
+			description: None,
+			expiry_secs: 3600,
+		})
+		.await
+		.unwrap();
+	let payment_ids_before: Vec<_> =
+		list_payments(&server_a).await.into_iter().map(|payment| payment.payment_id).collect();
+
+	server_a
+		.client()
+		.bolt11_send_probes(Bolt11SendProbesRequest {
+			invoice: fixed_invoice.invoice,
+			amount_msat: None,
+			route_parameters: None,
+		})
+		.await
+		.unwrap();
+	server_a
+		.client()
+		.bolt11_send_probes(Bolt11SendProbesRequest {
+			invoice: variable_invoice.invoice,
+			amount_msat: Some(10_000_000),
+			route_parameters: None,
+		})
+		.await
+		.unwrap();
+	server_a
+		.client()
+		.spontaneous_send_probes(SpontaneousSendProbesRequest {
+			amount_msat: 100_000,
+			node_id: server_b.node_id().to_string(),
+		})
+		.await
+		.unwrap();
+
+	let payment_ids_after: Vec<_> =
+		list_payments(&server_a).await.into_iter().map(|payment| payment.payment_id).collect();
+	assert_eq!(payment_ids_after, payment_ids_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cli_bolt11_send_underpaying_split_payment() {
 	let bitcoind = TestBitcoind::new();
 	let server_a = LdkServerHandle::start(&bitcoind).await;
@@ -1012,20 +1333,36 @@ async fn test_cli_pay() {
 	let server_b = LdkServerHandle::start(&bitcoind).await;
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
-	// Pay a BOLT11 invoice via unified `pay` command
-	let invoice_resp = server_b
-		.client()
-		.bolt11_receive(Bolt11ReceiveRequest {
-			amount_msat: Some(10_000_000),
-			description: Some(Bolt11InvoiceDescription {
-				kind: Some(bolt11_invoice_description::Kind::Direct("test".to_string())),
-			}),
-			expiry_secs: 3600,
-		})
-		.await
-		.unwrap();
-	let output = run_cli(&server_a, &["pay", &invoice_resp.invoice]);
-	assert!(output.get("bolt11_payment_id").is_some());
+	// Pay BOLT11 invoices with and without waiting for completion.
+	for wait in [false, true] {
+		let invoice_resp = server_b
+			.client()
+			.bolt11_receive(Bolt11ReceiveRequest {
+				amount_msat: Some(10_000_000),
+				description: Some(Bolt11InvoiceDescription {
+					kind: Some(bolt11_invoice_description::Kind::Direct("test".to_string())),
+				}),
+				expiry_secs: 3600,
+			})
+			.await
+			.unwrap();
+		if wait {
+			let output = run_cli(
+				&server_a,
+				&["pay", "--wait", "--wait-timeout", "30", &invoice_resp.invoice],
+			);
+			assert_eq!(output["payment_id"], output["payment"]["payment_id"]);
+			assert_eq!(output["payment"]["status"], "SUCCEEDED");
+			let preimage =
+				Vec::<u8>::from_hex(output["payment_preimage"].as_str().unwrap()).unwrap();
+			let invoice = Bolt11Invoice::from_str(&invoice_resp.invoice).unwrap();
+			assert_eq!(sha256::Hash::hash(&preimage).to_byte_array(), invoice.payment_hash().0);
+			assert!(output["bolt12_invoice"].is_null());
+		} else {
+			let output = run_cli(&server_a, &["pay", &invoice_resp.invoice]);
+			assert!(output.get("bolt11_payment_id").is_some());
+		}
+	}
 
 	// Pay a BOLT12 offer via unified `pay` command
 	let offer_resp = server_b
@@ -1121,8 +1458,6 @@ async fn test_cli_bolt12_create_payer_proof() {
 	let server_a = LdkServerHandle::start(&bitcoind).await;
 	let server_b = LdkServerHandle::start(&bitcoind).await;
 
-	let mut events_a = server_a.client().subscribe_events().await.unwrap();
-
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
 	let offer_resp = server_b
@@ -1136,17 +1471,13 @@ async fn test_cli_bolt12_create_payer_proof() {
 		.await
 		.unwrap();
 
-	let send_output = run_cli(&server_a, &["bolt12-send", &offer_resp.offer]);
+	let send_output =
+		run_cli(&server_a, &["pay", "--wait", "--wait-timeout", "30", &offer_resp.offer]);
 	let send_payment_id = send_output["payment_id"].as_str().unwrap();
 	assert!(!send_payment_id.is_empty());
-
-	let event_a = wait_for_event(&mut events_a, |e| matches!(e, Event::PaymentSuccessful(_))).await;
-	let Some(Event::PaymentSuccessful(successful)) = &event_a.event else {
-		panic!("expected PaymentSuccessful");
-	};
-	assert_eq!(successful.payment_id, send_payment_id);
-	let payment_preimage = successful.payment_preimage.as_ref().expect("preimage");
-	let invoice = successful.bolt12_invoice.as_ref().expect("bolt12 invoice");
+	assert_eq!(send_output["payment"]["payment_id"].as_str().unwrap(), send_payment_id);
+	let payment_preimage = send_output["payment_preimage"].as_str().expect("preimage");
+	let invoice = send_output["bolt12_invoice"].as_str().expect("bolt12 invoice");
 
 	let proof_output = run_cli(
 		&server_a,
@@ -1238,26 +1569,9 @@ async fn test_cli_get_payment_details() {
 	let server_b = LdkServerHandle::start(&bitcoind).await;
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
-	// Make a bolt11 payment via CLI
-	let invoice_resp = server_b
-		.client()
-		.bolt11_receive(Bolt11ReceiveRequest {
-			amount_msat: Some(10_000_000),
-			description: Some(Bolt11InvoiceDescription {
-				kind: Some(bolt11_invoice_description::Kind::Direct("test".to_string())),
-			}),
-			expiry_secs: 3600,
-		})
-		.await
-		.unwrap();
+	let payment_id = send_bolt11_payment(&server_a, &server_b, 10_000_000).await;
 
-	let send_output = run_cli(&server_a, &["bolt11-send", &invoice_resp.invoice]);
-	let payment_id = send_output["payment_id"].as_str().unwrap();
-
-	// Wait for payment to be recorded
-	tokio::time::sleep(Duration::from_secs(3)).await;
-
-	let output = run_cli(&server_a, &["get-payment-details", payment_id]);
+	let output = run_cli(&server_a, &["get-payment-details", &payment_id]);
 	assert!(output.get("payment").is_some());
 	assert_eq!(output["payment"]["payment_id"], payment_id);
 }
@@ -1269,24 +1583,14 @@ async fn test_cli_list_payments() {
 	let server_b = LdkServerHandle::start(&bitcoind).await;
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
-	// Make a bolt11 payment via CLI
-	let invoice_resp = server_b
-		.client()
-		.bolt11_receive(Bolt11ReceiveRequest {
-			amount_msat: Some(10_000_000),
-			description: Some(Bolt11InvoiceDescription {
-				kind: Some(bolt11_invoice_description::Kind::Direct("test".to_string())),
-			}),
-			expiry_secs: 3600,
-		})
-		.await
-		.unwrap();
-
-	run_cli(&server_a, &["bolt11-send", &invoice_resp.invoice]);
-	tokio::time::sleep(Duration::from_secs(3)).await;
+	let payment_id = send_bolt11_payment(&server_a, &server_b, 10_000_000).await;
+	let payments = list_payments(&server_a).await;
+	let expected_payment = payments.iter().find(|p| p.payment_id == payment_id).unwrap();
 
 	let output = run_cli(&server_a, &["list-payments"]);
-	assert!(!output["list"].as_array().unwrap().is_empty());
+	let payment =
+		output["list"].as_array().unwrap().iter().find(|p| p["payment_id"] == payment_id).unwrap();
+	assert_eq!(*payment, serde_json::to_value(expected_payment).unwrap());
 }
 
 #[tokio::test]
@@ -1300,7 +1604,7 @@ async fn test_cli_close_channel() {
 	assert!(output.is_object());
 
 	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
-	tokio::time::sleep(Duration::from_secs(2)).await;
+	wait_for_channels(&server_a, 0, Duration::from_secs(30)).await;
 
 	let channels_output = run_cli(&server_a, &["list-channels"]);
 	assert!(channels_output["channels"].as_array().unwrap().is_empty());
@@ -1317,7 +1621,7 @@ async fn test_cli_force_close_channel() {
 	assert!(output.is_object());
 
 	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
-	tokio::time::sleep(Duration::from_secs(2)).await;
+	wait_for_channels(&server_a, 0, Duration::from_secs(30)).await;
 
 	let channels_output = run_cli(&server_a, &["list-channels"]);
 	assert!(channels_output["channels"].as_array().unwrap().is_empty());
@@ -1370,6 +1674,132 @@ async fn test_cli_splice_out() {
 }
 
 #[tokio::test]
+async fn test_pending_splice_fee_bump_client_cli() {
+	let bitcoind = TestBitcoind::new();
+	let server = LdkServerHandle::start(&bitcoind).await;
+	let peer = LdkServerHandle::start(&bitcoind).await;
+	let channel = setup_funded_channel(&bitcoind, &server, &peer, 100_000).await;
+	let request = BumpChannelFundingFeeRequest {
+		user_channel_id: channel.clone(),
+		counterparty_node_id: peer.node_id().into(),
+	};
+	let error = server.client().bump_channel_funding_fee(request.clone()).await.unwrap_err();
+	assert_eq!(error.error_code, LightningError);
+	let mut wrong_peer = request.clone();
+	wrong_peer.counterparty_node_id = server.node_id().into();
+	assert_eq!(
+		server.client().bump_channel_funding_fee(wrong_peer).await.unwrap_err().error_code,
+		LightningError
+	);
+
+	let mut events = server.client().subscribe_events().await.unwrap();
+	// Use the same funded channel and splice-in operation as the existing splice fixtures.
+	run_cli(&server, &["splice-in", &channel, peer.node_id(), "50000sat"]);
+	let original = splice_txid(&mut events).await;
+	let original_tx = wait_for_transaction(&bitcoind, &original).await;
+	let funding_output = original_tx["vout"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|output| output["scriptPubKey"]["type"] == "witness_v0_scripthash")
+		.unwrap();
+	let expected_channel_value =
+		ldk_node::bitcoin::Amount::from_btc(funding_output["value"].as_f64().unwrap())
+			.unwrap()
+			.to_sat();
+	assert!(expected_channel_value >= 150_000);
+
+	let funding = payment_for_tx(&server, &original).await;
+	let error = server
+		.client()
+		.onchain_bump_fee(OnchainBumpFeeRequest {
+			payment_id: funding.payment_id,
+			fee_rate_sat_per_vb: Some(10),
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error.error_code, InvalidRequestError);
+
+	server.client().bump_channel_funding_fee(request.clone()).await.unwrap();
+	let replacement = splice_txid(&mut events).await;
+	assert_ne!(original, replacement);
+	wait_for_transaction(&bitcoind, &replacement).await;
+	let cli = run_cli(&server, &["bump-channel-funding-fee", &channel, peer.node_id()]);
+	assert_eq!(cli, json!({}));
+	let cli_txid = splice_txid(&mut events).await;
+	assert_ne!(replacement, cli_txid);
+	let replacement_tx = wait_for_transaction(&bitcoind, &cli_txid).await;
+	let replacement_output = replacement_tx["vout"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|output| output["scriptPubKey"] == funding_output["scriptPubKey"])
+		.unwrap();
+	assert_eq!(replacement_output["value"], funding_output["value"]);
+	let mempool: Vec<String> = bitcoind.bitcoind.client.call("getrawmempool", &[]).unwrap();
+	for old in [&original, &replacement] {
+		assert!(!mempool.contains(old));
+	}
+	mine_and_sync(&bitcoind, &[&server, &peer], 6).await;
+	tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			let channels = server.client().list_channels(ListChannelsRequest {}).await.unwrap();
+			if channels.channels.iter().any(|c| {
+				c.user_channel_id == channel
+					&& c.channel_value_sats == expected_channel_value
+					&& c.is_usable
+			}) {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("replacement splice did not confirm with the original amount");
+	assert_eq!(
+		server.client().bump_channel_funding_fee(request).await.unwrap_err().error_code,
+		LightningError
+	);
+}
+
+#[tokio::test]
+async fn test_pending_splice_fee_bump_invalid_requests() {
+	let bitcoind = TestBitcoind::new();
+	let server = LdkServerHandle::start(&bitcoind).await;
+	for id in ["", "-1", "xyz", "340282366920938463463374607431768211456"] {
+		let error = server
+			.client()
+			.bump_channel_funding_fee(BumpChannelFundingFeeRequest {
+				user_channel_id: id.into(),
+				counterparty_node_id: server.node_id().into(),
+			})
+			.await
+			.unwrap_err();
+		assert_eq!(error.error_code, InvalidRequestError);
+	}
+	for peer in ["", "invalid", &"00".repeat(33)] {
+		let error = server
+			.client()
+			.bump_channel_funding_fee(BumpChannelFundingFeeRequest {
+				user_channel_id: "1".into(),
+				counterparty_node_id: peer.into(),
+			})
+			.await
+			.unwrap_err();
+		assert_eq!(error.error_code, InvalidRequestError);
+	}
+	let error = server
+		.client()
+		.bump_channel_funding_fee(BumpChannelFundingFeeRequest {
+			user_channel_id: u128::MAX.to_string(),
+			counterparty_node_id: server.node_id().into(),
+		})
+		.await
+		.unwrap_err();
+	assert_eq!(error.error_code, LightningError);
+}
+
+#[tokio::test]
 async fn test_cli_graph_list_channels_empty() {
 	let bitcoind = TestBitcoind::new();
 	let server = LdkServerHandle::start(&bitcoind).await;
@@ -1394,21 +1824,11 @@ async fn test_cli_graph_with_channel() {
 	let server_b = LdkServerHandle::start(&bitcoind).await;
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
 
-	// Wait for the channel announcement to appear in the network graph.
-	let scid = {
-		let start = std::time::Instant::now();
-		loop {
-			let output = run_cli(&server_a, &["graph-list-channels"]);
-			let scids = output["short_channel_ids"].as_array().unwrap();
-			if !scids.is_empty() {
-				break scids[0].as_u64().unwrap().to_string();
-			}
-			if start.elapsed() > Duration::from_secs(30) {
-				panic!("Timed out waiting for channel to appear in network graph");
-			}
-			tokio::time::sleep(Duration::from_secs(1)).await;
-		}
-	};
+	wait_for_gossip(&server_a, 1, Duration::from_secs(30)).await;
+	let output = run_cli(&server_a, &["graph-list-channels"]);
+	let scids = output["short_channel_ids"].as_array().unwrap();
+	assert_eq!(scids.len(), 1);
+	let scid = scids[0].as_u64().unwrap().to_string();
 
 	// Test GraphGetChannel: should return channel info with both our nodes.
 	let output = run_cli(&server_a, &["graph-get-channel", &scid]);
@@ -1534,7 +1954,8 @@ async fn forwarded_payment_event_and_history(tracking_mode: &str) {
 	let b_addr = SocketAddress::from_str(&format!("127.0.0.1:{}", server_b.p2p_port)).unwrap();
 	builder_c.add_liquidity_source(b_node_id, b_addr, None, true);
 
-	let mnemonic_c = ldk_node::bip39::Mnemonic::generate(24).unwrap();
+	let mnemonic_c =
+		ldk_node::bip39::Mnemonic::generate(ldk_node::bip39::WordCount::Words24).unwrap();
 	let node_entropy_c = ldk_node::entropy::NodeEntropy::from_bip39_mnemonic(mnemonic_c, None);
 	let node_c = builder_c.build(node_entropy_c).unwrap();
 
@@ -1587,6 +2008,16 @@ async fn forwarded_payment_event_and_history(tracking_mode: &str) {
 	assert_eq!(event_payment.prev_htlcs.len(), 1);
 	assert_eq!(event_payment.next_htlcs.len(), 1);
 	assert!(event_payment.total_fee_earned_msat.is_some());
+
+	// LDK Node persists the forward before emitting the event in detailed mode.
+	// Query once without polling to check that ordering; stats mode omits individual records.
+	let history = server_b
+		.client()
+		.list_forwarded_payments(ListForwardedPaymentsRequest { page_token: None })
+		.await
+		.unwrap();
+	assert_eq!(history.forwarded_payments.len(), usize::from(tracking_mode == "detailed"));
+	assert!(history.next_page_token.is_none());
 
 	// Both tracking modes expose per-channel totals after forwarding.
 	let mode = run_cli(&server_b, &["get-forwarded-payment-tracking-mode"]);
@@ -1645,19 +2076,10 @@ async fn forwarded_payment_event_and_history(tracking_mode: &str) {
 	let pairs = run_cli(&server_b, &["list-channel-pair-forwarding-stats"]);
 	assert!(pairs["list"].as_array().unwrap().is_empty());
 
-	// LDK Node persists the forward before it emits the event.
-	let history = server_b
-		.client()
-		.list_forwarded_payments(ListForwardedPaymentsRequest { page_token: None })
-		.await
-		.unwrap();
 	if tracking_mode == "stats" {
-		assert!(history.forwarded_payments.is_empty());
-		assert!(history.next_page_token.is_none());
 		node_c.stop().unwrap();
 		return;
 	}
-	assert_eq!(history.forwarded_payments.len(), 1);
 	let record = &history.forwarded_payments[0];
 	let timestamp = record.forwarded_at_timestamp;
 	assert!(timestamp > 0);
@@ -1690,7 +2112,6 @@ async fn forwarded_payment_event_and_history(tracking_mode: &str) {
 	assert_eq!(record.total_fee_earned_msat, event_payment.total_fee_earned_msat);
 	assert_eq!(record.skimmed_fee_msat, event_payment.skimmed_fee_msat);
 	assert_eq!(record.claim_from_onchain_tx, event_payment.claim_from_onchain_tx);
-	assert!(history.next_page_token.is_none());
 
 	node_c.stop().unwrap();
 
@@ -1850,8 +2271,15 @@ async fn test_hodl_invoice_fail() {
 	);
 	let invoice = invoice_resp["invoice"].as_str().unwrap();
 
-	// Pay the hodl invoice from A
-	run_cli(&server_a, &["bolt11-send", invoice]);
+	// Keep `pay --wait` running while B decides whether to accept the payment.
+	let payer = Command::new(e2e_tests::cli_binary_path())
+		.arg("--config")
+		.arg(&server_a.config_path)
+		.args(["pay", "--wait", "--wait-timeout", "30", invoice])
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
 
 	// Verify PaymentClaimable event on B
 	let event_b = wait_for_event(&mut events_b, |e| matches!(e, Event::PaymentClaimable(_))).await;
@@ -1870,6 +2298,189 @@ async fn test_hodl_invoice_fail() {
 
 	// Fail the payment on B using CLI
 	run_cli(&server_b, &["bolt11-fail-for-id", &claimable.payment_id]);
+
+	// Verify PaymentFailed on A and its failure reason.
+	let event_a = wait_for_event(&mut events_a, |e| matches!(e, Event::PaymentFailed(_))).await;
+	let Some(Event::PaymentFailed(failed)) = &event_a.event else {
+		panic!("expected PaymentFailed");
+	};
+	assert!(!failed.payment.as_ref().unwrap().payment_id.is_empty());
+	assert_eq!(failed.reason, Some(PaymentFailureReason::RecipientRejected as i32));
+
+	// The CLI must preserve the same failure details as the event API.
+	let output = payer.wait_with_output().unwrap();
+	assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+	let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+	assert_eq!(receipt["reason"], "PAYMENT_FAILURE_REASON_RECIPIENT_REJECTED");
+	assert_eq!(receipt, serde_json::to_value(failed).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_jit_hodl_invoice_claim() {
+	let bitcoind = TestBitcoind::new();
+
+	// A: normal payer node
+	let server_a = LdkServerHandle::start(&bitcoind).await;
+
+	// Subscribe to events on A before any payments
+	let mut events_a = server_a.client().subscribe_events().await.unwrap();
+
+	// B: LSP node (all e2e servers include LSPS2 service config)
+	let server_b = LdkServerHandle::start(&bitcoind).await;
+
+	// Open channel A -> B (1M sats, larger for JIT forwarding)
+	setup_funded_channel(&bitcoind, &server_a, &server_b, 1_000_000).await;
+
+	// Fund B additionally so it can open JIT channel to C
+	let addr_b = server_b.client().onchain_receive(OnchainReceiveRequest {}).await.unwrap().address;
+	bitcoind.fund_address(&addr_b, 1.0);
+	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
+
+	// C: JIT client
+	let lsp_pubkey = server_b.node_id().to_string();
+	let lsp_addr = format!("127.0.0.1:{}", server_b.p2p_port);
+	let server_c = LdkServerHandle::start_with_config(&bitcoind, |params| {
+		TestConfigBuilder::new(params).lsps_client(&lsp_pubkey, &lsp_addr, true).build()
+	})
+	.await;
+	let mut events_c = server_c.client().subscribe_events().await.unwrap();
+
+	let preimage_bytes_1 = [43u8; 32];
+	let preimage_hex_1 = preimage_bytes_1.to_lower_hex_string();
+	let payment_hash_1 = sha256::Hash::hash(&preimage_bytes_1);
+	let payment_hash_hex_1 = payment_hash_1.to_byte_array().to_lower_hex_string();
+
+	let preimage_bytes_2 = [44u8; 32];
+	let payment_hash_2 = sha256::Hash::hash(&preimage_bytes_2);
+	let payment_hash_hex_2 = payment_hash_2.to_byte_array().to_lower_hex_string();
+
+	// Create fixed amount hodl invoice on c
+	let invoice_resp_1 = run_cli(
+		&server_c,
+		&[
+			"bolt11-receive-via-jit-channel-for-hash",
+			&payment_hash_hex_1,
+			"100000000msat",
+			"-d",
+			"jit hodl test",
+			"-e",
+			"3600",
+		],
+	);
+	let invoice_1 = invoice_resp_1["invoice"].as_str().unwrap();
+	assert!(!invoice_1.is_empty());
+
+	// Create variable amount hodl invoice on c
+	let invoice_resp_2 = run_cli(
+		&server_c,
+		&[
+			"bolt11-receive-variable-amount-via-jit-channel-for-hash",
+			&payment_hash_hex_2,
+			"-d",
+			"jit variable hodl test",
+			"-e",
+			"3600",
+		],
+	);
+	let invoice_2 = invoice_resp_2["invoice"].as_str().unwrap();
+	assert!(!invoice_2.is_empty());
+
+	// Pay the hodl invoice from A
+	run_cli(&server_a, &["bolt11-send", invoice_1]);
+
+	// Wait for PaymentClaimable event on C (drain other events)
+	let claimable =
+		wait_for_event(&mut events_c, |e| matches!(e, Event::PaymentClaimable(_))).await;
+	let Some(Event::PaymentClaimable(claimable_event)) = &claimable.event else {
+		panic!("expected PaymentClaimable");
+	};
+	assert!(claimable_event.claim_deadline.is_some());
+	assert!(!claimable_event.payment_id.is_empty());
+
+	// Claim the payment on C
+	let claimable_amount = format!("{}msat", claimable_event.claimable_amount_msat);
+	let args: Vec<&str> = vec![
+		"bolt11-claim-for-id",
+		&claimable_event.payment_id,
+		&preimage_hex_1,
+		"-c",
+		&claimable_amount,
+	];
+
+	run_cli(&server_c, &args);
+
+	// Wait for PaymentSuccessful on A after claim (drain other events)
+	let successful =
+		wait_for_event(&mut events_a, |e| matches!(e, Event::PaymentSuccessful(_))).await;
+	let Some(Event::PaymentSuccessful(event)) = &successful.event else {
+		panic!("expected PaymentSuccessful");
+	};
+	assert!(!event.payment.as_ref().unwrap().payment_id.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_jit_hodl_invoice_fail() {
+	let bitcoind = TestBitcoind::new();
+
+	// A: normal payer node
+	let server_a = LdkServerHandle::start(&bitcoind).await;
+
+	// Subscribe to events on A before any payments
+	let mut events_a = server_a.client().subscribe_events().await.unwrap();
+
+	// B: LSP node (all e2e servers include LSPS2 service config)
+	let server_b = LdkServerHandle::start(&bitcoind).await;
+
+	// Open channel A -> B (1M sats, larger for JIT forwarding)
+	setup_funded_channel(&bitcoind, &server_a, &server_b, 1_000_000).await;
+
+	// Fund B additionally so it can open JIT channel to C
+	let addr_b = server_b.client().onchain_receive(OnchainReceiveRequest {}).await.unwrap().address;
+	bitcoind.fund_address(&addr_b, 1.0);
+	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
+
+	// C: JIT client
+	let lsp_pubkey = server_b.node_id().to_string();
+	let lsp_addr = format!("127.0.0.1:{}", server_b.p2p_port);
+	let server_c = LdkServerHandle::start_with_config(&bitcoind, |params| {
+		TestConfigBuilder::new(params).lsps_client(&lsp_pubkey, &lsp_addr, true).build()
+	})
+	.await;
+	let mut events_c = server_c.client().subscribe_events().await.unwrap();
+
+	let preimage_bytes = [43u8; 32];
+	let payment_hash = sha256::Hash::hash(&preimage_bytes);
+	let payment_hash_hex = payment_hash.to_byte_array().to_lower_hex_string();
+
+	// Create fixed amount hodl invoice on c
+	let invoice_resp = run_cli(
+		&server_c,
+		&[
+			"bolt11-receive-via-jit-channel-for-hash",
+			&payment_hash_hex,
+			"100000000msat",
+			"-d",
+			"jit hodl test",
+			"-e",
+			"3600",
+		],
+	);
+	let invoice = invoice_resp["invoice"].as_str().unwrap();
+	assert!(!invoice.is_empty());
+
+	// Pay the hodl invoice from A
+	run_cli(&server_a, &["bolt11-send", invoice]);
+
+	// Wait for PaymentClaimable event on C (drain other events)
+	let claimable =
+		wait_for_event(&mut events_c, |e| matches!(e, Event::PaymentClaimable(_))).await;
+	let Some(Event::PaymentClaimable(claimable_event)) = &claimable.event else {
+		panic!("expected PaymentClaimable");
+	};
+	assert!(claimable_event.claim_deadline.is_some());
+	assert!(!claimable_event.payment_id.is_empty());
+
+	run_cli(&server_c, &["bolt11-fail-for-id", &claimable_event.payment_id]);
 
 	// Verify PaymentFailed on A and its failure reason.
 	let event_a = wait_for_event(&mut events_a, |e| matches!(e, Event::PaymentFailed(_))).await;
@@ -1908,10 +2519,11 @@ async fn test_metrics_endpoint() {
 	assert!(metrics.contains("ldk_server_total_anchor_channels_reserve_sats 0"));
 	assert!(metrics.contains("ldk_server_total_lightning_balance_sats 0"));
 
-	// Set up channel and make a payment to trigger metrics update
+	// Set up the channel and confirm the wallet deposit and channel funding transaction.
 	setup_funded_channel(&bitcoind, &server_a, &server_b, 100_000).await;
+	mine_and_sync(&bitcoind, &[&server_a, &server_b], 6).await;
 
-	// Poll for channel, peer and balance metrics.
+	// Wait for both onchain payments and the channel, peer and balance metrics.
 	let timeout = Duration::from_secs(10);
 	let start = std::time::Instant::now();
 	loop {
@@ -1919,7 +2531,10 @@ async fn test_metrics_endpoint() {
 		if metrics.contains("ldk_server_total_peers_count 1")
 			&& metrics.contains("ldk_server_total_channels_count 1")
 			&& metrics.contains("ldk_server_total_public_channels_count 1")
-			&& metrics.contains("ldk_server_total_payments_count 2")
+			&& metrics.contains("ldk_server_total_payments_count 2\n")
+			&& metrics.contains("ldk_server_total_successful_payments_count 2\n")
+			&& metrics.contains("ldk_server_total_pending_payments_count 0\n")
+			&& metrics.contains("ldk_server_total_failed_payments_count 0\n")
 			&& !metrics.contains("ldk_server_total_lightning_balance_sats 0")
 			&& !metrics.contains("ldk_server_total_onchain_balance_sats 0")
 			&& !metrics.contains("ldk_server_spendable_onchain_balance_sats 0")
@@ -1938,26 +2553,17 @@ async fn test_metrics_endpoint() {
 		tokio::time::sleep(Duration::from_secs(1)).await;
 	}
 
-	let invoice_resp = server_b
-		.client()
-		.bolt11_receive(Bolt11ReceiveRequest {
-			amount_msat: Some(10_000_000),
-			description: Some(Bolt11InvoiceDescription {
-				kind: Some(bolt11_invoice_description::Kind::Direct("metrics test".to_string())),
-			}),
-			expiry_secs: 3600,
-		})
-		.await
-		.unwrap();
+	send_bolt11_payment(&server_a, &server_b, 10_000_000).await;
 
-	run_cli(&server_a, &["bolt11-send", &invoice_resp.invoice]);
-
-	// Wait to receive the PaymentSuccessful event and update metrics
+	// The deposit, channel funding and BOLT11 payment must all be counted as successful.
 	let timeout = Duration::from_secs(30);
 	let start = std::time::Instant::now();
 	loop {
 		let metrics = client.get_metrics().await.unwrap();
-		if metrics.contains("ldk_server_total_successful_payments_count 1")
+		if metrics.contains("ldk_server_total_payments_count 3\n")
+			&& metrics.contains("ldk_server_total_successful_payments_count 3\n")
+			&& metrics.contains("ldk_server_total_pending_payments_count 0\n")
+			&& metrics.contains("ldk_server_total_failed_payments_count 0\n")
 			&& !metrics.contains("ldk_server_total_lightning_balance_sats 0")
 			&& !metrics.contains("ldk_server_total_onchain_balance_sats 0")
 			&& !metrics.contains("ldk_server_spendable_onchain_balance_sats 0")
@@ -1966,7 +2572,7 @@ async fn test_metrics_endpoint() {
 			break;
 		}
 		if start.elapsed() > timeout {
-			panic!("Timed out waiting for payment metrics to update");
+			panic!("Timed out waiting for payment metrics to update. Current metrics:\n{metrics}");
 		}
 		tokio::time::sleep(Duration::from_millis(500)).await;
 	}

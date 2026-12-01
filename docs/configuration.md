@@ -52,7 +52,8 @@ on macOS).
 
 Core node settings: which Bitcoin network to use, Lightning peer listening and announcement
 addresses, the gRPC bind address, node alias, optional Rapid Gossip Sync / pathfinding
-scores URLs, the async payments role, and zero-fee commitment channels.
+scores URLs, the async payments role, zero-fee commitment channels, and the per-channel
+anchor reserve.
 
 Set `async_payments_role = "client"` to ask peers to hold HTLCs where possible, allowing
 this node to go offline. Set `async_payments_role = "server"` to hold async payment HTLCs
@@ -63,6 +64,30 @@ Set `enable_zero_fee_commitments = true` to prefer zero-fee commitment channels,
 falling back to other channel types supported by the peer. Enabling this setting requires a chain
 source that supports Bitcoin Core's `submitpackage` RPC, and relays TRUC, P2A, and ephemeral
 dust. The default is `false`.
+
+Set `anchor_per_channel_reserve_sats` to the amount of on-chain funds, in satoshis, that LDK
+keeps available per anchor channel to fee-bump the commitment and closing transactions. The
+default is `25000`, matching LDK Node. The reserve scales with the number of anchor channels,
+reduces the spendable on-chain balance, is kept back from send-all transactions, and also applies
+to outbound channel opens. Lowering it on a node with existing anchor channels makes some of
+their previously reserved funds withdrawable.
+
+Inbound anchor channels are rejected while the node's spendable on-chain balance is below the
+required reserve, which blocks LSP-funded channels (such as LSPS1 purchases or LSPS2 JIT
+channels) on a wallet that has not been funded yet. Set the value to `0` to accept inbound
+anchor channels with zero on-chain balance while keeping LDK's fee-bump handling enabled for
+funds that arrive later. This differs from LDK Node's
+`trusted_peers_no_reserve` (not currently configurable in LDK Server), which additionally
+makes LDK rely on the peer to confirm channel closing transactions.
+
+> **Warning:** Anchor-channel HTLC claim transactions are signed with zero fee and need wallet
+> inputs to confirm. With no on-chain funds, in-flight HTLC value can be lost if the counterparty
+> claims via the other path first. A zero (or very low) reserve can also delay an urgent channel
+> close. If `enable_zero_fee_commitments = true` results in a zero-fee commitment, a zero reserve
+> on an empty wallet means a force-close cannot confirm at all until funds arrive.
+
+The same setting is available as `--node-anchor-per-channel-reserve-sats` or
+`LDK_SERVER_NODE_ANCHOR_PER_CHANNEL_RESERVE_SATS`.
 
 Set `forwarded_payment_tracking_mode = "detailed"` to store individual
 forwards. LDK Node retains these records for the current and previous one-hour buckets, then
@@ -115,7 +140,7 @@ cooldown_secs = 3600
 
 Where local ldk-server data is stored. Defaults to `~/.ldk-server/` on Linux and
 `~/Library/Application Support/ldk-server/` on macOS. This directory is still used for
-the node mnemonic, API key, TLS material, and logs when LDK Node state and history
+the node mnemonic, macaroon credentials, TLS material, and logs when LDK Node state and history
 use PostgreSQL.
 
 ### `[storage.postgres]`
@@ -131,10 +156,16 @@ kv_table_name = "ldk_data"
 certificate_path = "/path/to/postgres-ca.pem"
 ```
 
-Only `connection_string` is required. `db_name`, `kv_table_name`, and `certificate_path`
-are optional. If `db_name` is set, do not also include a database name in the connection
-string. If `certificate_path` is set, the file must contain a PEM-encoded CA certificate
-for TLS PostgreSQL connections.
+Only `connection_string` is required. `db_name` and `kv_table_name` are optional. If
+`db_name` is set, do not also include a database name in the connection string.
+
+`certificate_path` is optional, but **required to enable PostgreSQL TLS**. The file must
+contain a PEM-encoded CA certificate, which is added to the system's default trusted roots.
+Without `certificate_path`, the default `sslmode=prefer` uses plaintext even when PostgreSQL
+supports TLS, and `sslmode=require` fails to connect. System trust alone does not enable TLS.
+
+When `certificate_path` is set, TLS is required, including with the default `sslmode=prefer`.
+Combining it with `sslmode=disable` is rejected.
 
 Storage migration is not supported. ldk-server refuses to start with PostgreSQL when an existing
 `ldk_node_data.sqlite` file is present. After the first successful PostgreSQL node build,
@@ -153,6 +184,9 @@ logging to file, set `max_size_mb` and `rotation_interval_hours` params to `0`.
 
 The server will also reopen the log file on `SIGHUP` for compatibility with external 
 tools like `logrotate`.
+
+`level` and `file` are also available as `--log-level` / `LDK_SERVER_LOG_LEVEL` and
+`--log-file` / `LDK_SERVER_LOG_FILE`.
 
 ### `[tls]`
 
@@ -190,8 +224,8 @@ to register several LSPs. Each LSP's supported protocols are discovered on start
 [bLIP-50 / LSPS0](https://github.com/lightning/blips/blob/master/blip-0050.md). LDK Server
 currently supports LSPS2 only, so an LSP that does not advertise it is registered but unused.
 
-When at least one LSPS2-capable LSP is configured, the `Bolt11ReceiveViaJitChannel` and
-`Bolt11ReceiveVariableAmountViaJitChannel` RPCs become available, and the cheapest fee offer
+When at least one LSPS2-capable LSP is configured, the `Bolt11ReceiveViaJitChannel`, 
+`Bolt11ReceiveVariableAmountViaJitChannel`, `Bolt11ReceiveViaJitChannelForHash` and `Bolt11ReceiveVariableAmountViaJitChannelForHash` RPCs become available, and the cheapest fee offer
 across all LSPS2-capable LSPs is selected per invoice.
 
 Requires each LSP's public key and address. Some LSPs also require an authentication token.
@@ -251,7 +285,11 @@ Two resolution methods are supported via the `mode` field:
   tls.crt                # TLS certificate (PEM)
   tls.key                # TLS private key (PEM)
   <network>/                # e.g., bitcoin/, regtest/, signet/
-    api_key                # API key
+    macaroons/
+      admin.macaroon       # Admin token (0400)
+      roots/               # Private root keys (0700)
+        admin.toml         # Admin root key and permissions (0400)
+        <id>.toml          # Root key and permissions from CreateMacaroon (0400)
     ldk-server.log         # Log file
     ldk_node_postgres.lock  # Present when LDK Node state uses PostgreSQL
     ldk_node_data.sqlite   # LDK Node state, payments, and forwarding history
@@ -265,4 +303,4 @@ guidance.
 
 When `[storage.postgres]` is configured, LDK Node wallet state, channel state, payment
 history, and forwarding history are stored in PostgreSQL instead of `ldk_node_data.sqlite`.
-The storage directory remains required for the mnemonic, API key, TLS material, and logs.
+The storage directory remains required for the mnemonic, macaroon credentials, TLS material, and logs.

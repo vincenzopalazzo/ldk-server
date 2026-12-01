@@ -8,15 +8,14 @@
 // licenses.
 
 mod api;
+mod macaroons;
 mod service;
 mod util;
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine;
@@ -34,27 +33,31 @@ use ldk_node::{Builder, CustomTlvRecord, Event, Node};
 use ldk_server_grpc::events;
 use ldk_server_grpc::events::{event_envelope, EventEnvelope};
 use ldk_server_grpc::types::{HtlcLocator, Payment};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 #[cfg(test)]
 use prost::Message;
 use tokio::net::TcpListener;
 use tokio::select;
-use tokio::signal::unix::SignalKind;
+use tokio::signal::unix::{Signal, SignalKind};
 use tokio::sync::broadcast;
 
 use crate::api::node_to_proto_custom_tlv;
+use crate::macaroons::MacaroonStore;
 use crate::service::NodeService;
 use crate::util::config::{load_config, ArgsConfig, ChainSource, LdkNodeStorageConfig};
 use crate::util::logger::{LogConfig, ServerLogger};
 use crate::util::metrics::Metrics;
 use crate::util::proto_adapter::payment_to_proto;
 use crate::util::tls::get_or_generate_tls_config;
-use crate::util::{create_dir_all_private, systemd, write_new};
+use crate::util::{systemd, write_new};
 
-const API_KEY_FILE: &str = "api_key";
-const API_KEY_LEN: usize = 32;
 const LDK_NODE_POSTGRES_LOCK_FILE: &str = "ldk_node_postgres.lock";
-const FULL_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")");
+// LDK Node's PostgreSQL lease outlives a process that exits without releasing it, so on
+// startup we wait for a stale lease to expire instead of failing immediately.
+const KV_STORE_IN_USE_RETRY_TIMEOUT: Duration = Duration::from_secs(60);
+const KV_STORE_IN_USE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const FULL_VERSION: &str =
+	concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_HASH"), ")");
 
 pub fn get_default_data_dir() -> Option<PathBuf> {
 	#[cfg(target_os = "macos")]
@@ -140,10 +143,10 @@ fn main() {
 		},
 	};
 
-	let api_key = match load_or_generate_api_key(&network_dir) {
-		Ok(key) => key,
+	let macaroon_store = match MacaroonStore::load_or_create(&network_dir) {
+		Ok(store) => Arc::new(store),
 		Err(e) => {
-			eprintln!("Failed to load or generate API key: {e}");
+			eprintln!("Failed to load or create macaroons: {e}");
 			std::process::exit(-1);
 		},
 	};
@@ -156,6 +159,8 @@ fn main() {
 	ldk_node_config.hrn_config = config_file.hrn_config;
 	ldk_node_config.anchor_channels_config.enable_zero_fee_commitments =
 		config_file.enable_zero_fee_commitments;
+	ldk_node_config.anchor_channels_config.per_channel_reserve_sats =
+		config_file.anchor_per_channel_reserve_sats;
 	// The server exposes receive-for-hash APIs, so unknown inbound BOLT11 HTLCs
 	// must emit PaymentClaimable instead of being failed back.
 	ldk_node_config.manually_handle_unknown_bolt11_payments = true;
@@ -289,12 +294,22 @@ fn main() {
 
 	let uses_postgres =
 		matches!(config_file.ldk_node_storage, LdkNodeStorageConfig::Postgres { .. });
-	let node = match build_node(builder, node_entropy, config_file.ldk_node_storage) {
-		Ok(node) => node,
-		Err(e) => {
-			error!("Failed to build LDK Node: {e}");
-			std::process::exit(-1);
-		},
+	let build_deadline = Instant::now() + KV_STORE_IN_USE_RETRY_TIMEOUT;
+	let node = loop {
+		match build_node(&builder, node_entropy, &config_file.ldk_node_storage) {
+			Ok(node) => break node,
+			Err(ldk_node::BuildError::KVStoreAlreadyInUse) if Instant::now() < build_deadline => {
+				warn!(
+					"LDK Node storage is in use by another node, retrying in {}s.",
+					KV_STORE_IN_USE_RETRY_INTERVAL.as_secs()
+				);
+				std::thread::sleep(KV_STORE_IN_USE_RETRY_INTERVAL);
+			},
+			Err(e) => {
+				error!("Failed to build LDK Node: {e}");
+				std::process::exit(-1);
+			},
+		}
 	};
 	if uses_postgres {
 		if let Err(e) = persist_postgres_storage_lock(&network_dir) {
@@ -306,6 +321,30 @@ fn main() {
 
 	let (event_sender, _) = broadcast::channel::<EventEnvelope>(1024);
 	let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+	// Set up everything that can fail locally before the node starts, so that a failure never
+	// leaves a running node behind, and handle signals from the start.
+	let server_config =
+		match get_or_generate_tls_config(config_file.tls_config, storage_dir.to_str().unwrap()) {
+			Ok(config) => config,
+			Err(e) => {
+				error!("Failed to set up TLS: {e}");
+				std::process::exit(-1);
+			},
+		};
+	let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+	let grpc_listener = match runtime.block_on(TcpListener::bind(config_file.grpc_service_addr)) {
+		Ok(listener) => listener,
+		Err(e) => {
+			error!("Failed to bind gRPC service address {}: {e}", config_file.grpc_service_addr);
+			std::process::exit(-1);
+		},
+	};
+
+	let mut sighup_stream = register_signal(&runtime, SignalKind::hangup());
+	let mut sigterm_stream = register_signal(&runtime, SignalKind::terminate());
+	let mut sigint_stream = register_signal(&runtime, SignalKind::interrupt());
 
 	info!("Starting ldk-server version {FULL_VERSION}");
 	match node.start() {
@@ -328,22 +367,6 @@ fn main() {
 	}
 
 	runtime.block_on(async {
-		// Register SIGHUP handler for log rotation
-		let mut sighup_stream = match tokio::signal::unix::signal(SignalKind::hangup()) {
-			Ok(stream) => stream,
-			Err(e) => {
-				error!("Failed to register SIGHUP handler: {e}");
-				std::process::exit(-1);
-			}
-		};
-
-		let mut sigterm_stream = match tokio::signal::unix::signal(SignalKind::terminate()) {
-			Ok(stream) => stream,
-			Err(e) => {
-				error!("Failed to register for SIGTERM stream: {e}");
-				std::process::exit(-1);
-			}
-		};
 		let event_node = Arc::clone(&node);
 		let mut ready_channel_ids: HashSet<ChannelId> = event_node
 			.list_channels()
@@ -383,21 +406,6 @@ fn main() {
 			None
 		};
 
-		let grpc_listener = TcpListener::bind(config_file.grpc_service_addr)
-			.await
-			.expect("Failed to bind listening port");
-
-		let server_config = match get_or_generate_tls_config(
-			config_file.tls_config,
-			storage_dir.to_str().unwrap(),
-		) {
-			Ok(config) => config,
-			Err(e) => {
-				error!("Failed to set up TLS: {e}");
-				std::process::exit(-1);
-			}
-		};
-		let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
 		info!("gRPC service listening on {}", config_file.grpc_service_addr);
 
 		systemd::notify_ready();
@@ -716,7 +724,7 @@ fn main() {
 						Ok((stream, _)) => {
 							let node_service = NodeService::new(
 								Arc::clone(&node),
-								api_key.clone(),
+								Arc::clone(&macaroon_store),
 								metrics.clone(),
 								metrics_auth_header.clone(),
 								event_sender.clone(),
@@ -738,7 +746,7 @@ fn main() {
 						Err(e) => error!("Failed to accept connection: {}", e),
 					}
 				}
-				_ = tokio::signal::ctrl_c() => {
+				_ = sigint_stream.recv() => {
 					info!("Received CTRL-C, shutting down..");
 					let _ = shutdown_tx.send(true);
 					break;
@@ -762,6 +770,16 @@ fn main() {
 	node.stop().expect("Shutdown should always succeed.");
 	info!("Shutdown complete..");
 	log::logger().flush();
+}
+
+fn register_signal(runtime: &tokio::runtime::Runtime, kind: SignalKind) -> Signal {
+	match runtime.block_on(async { tokio::signal::unix::signal(kind) }) {
+		Ok(signal) => signal,
+		Err(e) => {
+			error!("Failed to register signal handler for {kind:?}: {e}");
+			std::process::exit(-1);
+		},
+	}
 }
 
 fn ensure_no_unsupported_storage_migration(
@@ -807,8 +825,8 @@ fn persist_postgres_storage_lock(network_dir: &Path) -> Result<(), String> {
 }
 
 fn build_node(
-	builder: Builder, node_entropy: ldk_node::entropy::NodeEntropy,
-	ldk_node_storage: LdkNodeStorageConfig,
+	builder: &Builder, node_entropy: ldk_node::entropy::NodeEntropy,
+	ldk_node_storage: &LdkNodeStorageConfig,
 ) -> Result<Node, ldk_node::BuildError> {
 	match ldk_node_storage {
 		LdkNodeStorageConfig::Sqlite => builder.build(node_entropy),
@@ -819,10 +837,10 @@ fn build_node(
 			certificate_pem,
 		} => builder.build_with_postgres_store(
 			node_entropy,
-			connection_string,
-			db_name,
-			kv_table_name,
-			certificate_pem,
+			connection_string.clone(),
+			db_name.clone(),
+			kv_table_name.clone(),
+			certificate_pem.clone(),
 		),
 	}
 }
@@ -1035,45 +1053,6 @@ fn closure_reason_details(
 	}
 }
 
-/// Loads the API key from a file, or generates a new one if it doesn't exist.
-/// The API key file is stored with 0400 permissions (read-only for owner).
-fn load_or_generate_api_key(storage_dir: &Path) -> std::io::Result<String> {
-	let api_key_path = storage_dir.join(API_KEY_FILE);
-
-	let file = match fs::File::open(&api_key_path) {
-		Ok(file) => Some(file),
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-		Err(e) => return Err(e),
-	};
-
-	if let Some(file) = file {
-		let mut key_bytes = Vec::with_capacity(API_KEY_LEN + 1);
-		file.take((API_KEY_LEN + 1) as u64).read_to_end(&mut key_bytes)?;
-		if key_bytes.len() != API_KEY_LEN {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::InvalidData,
-				format!(
-					"API key file '{}' must contain exactly {API_KEY_LEN} bytes",
-					api_key_path.display()
-				),
-			));
-		}
-		Ok(key_bytes.to_lower_hex_string())
-	} else {
-		// Ensure the storage directory exists
-		create_dir_all_private(storage_dir)?;
-
-		// Generate a 32-byte random API key
-		let mut key_bytes = [0u8; API_KEY_LEN];
-		getrandom::getrandom(&mut key_bytes).map_err(std::io::Error::other)?;
-
-		write_new(&api_key_path, &key_bytes, 0o400)?;
-
-		debug!("Generated new API key at {}", api_key_path.display());
-		Ok(key_bytes.to_lower_hex_string())
-	}
-}
-
 fn build_payment_claimable_proto(
 	payment: Payment, custom_records: &[CustomTlvRecord], claim_deadline: Option<u32>,
 	claimable_amount_msat: u64, payment_id: String,
@@ -1096,23 +1075,6 @@ mod tests {
 	use ldk_server_grpc::events::channel_state_change_reason::Details;
 
 	use super::*;
-
-	#[test]
-	fn load_api_key_rejects_invalid_lengths() {
-		let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-		let dir = std::env::temp_dir()
-			.join(format!("ldk-server-api-key-length-{}-{nonce}", std::process::id()));
-		fs::create_dir_all(&dir).unwrap();
-		let path = dir.join(API_KEY_FILE);
-
-		for len in [0, 1, API_KEY_LEN - 1, API_KEY_LEN + 1] {
-			fs::write(&path, vec![0x42; len]).unwrap();
-			let error = load_or_generate_api_key(&dir).unwrap_err();
-			assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-		}
-
-		fs::remove_dir_all(dir).unwrap();
-	}
 
 	#[test]
 	fn postgres_storage_rejects_existing_sqlite_state() {

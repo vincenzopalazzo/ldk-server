@@ -137,6 +137,35 @@ fn page_token_schema() -> Value {
 	})
 }
 
+pub fn create_macaroon_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {
+			"name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$"},
+			"permissions": {"type": "array", "minItems": 1, "items": {
+				"type": "string", "enum": ldk_server_client::ldk_server_grpc::permissions::ALL_PERMISSIONS
+			}, "description": "Permissions to grant. Use admin by itself for unrestricted access."}
+		},
+		"required": ["name", "permissions"]
+	})
+}
+
+pub fn list_macaroons_schema() -> Value {
+	json!({"type": "object", "properties": {}, "required": []})
+}
+
+pub fn revoke_macaroon_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {"id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"}},
+		"required": ["id"]
+	})
+}
+
+pub fn get_permissions_schema() -> Value {
+	json!({"type": "object", "properties": {}, "required": []})
+}
+
 pub fn get_node_info_schema() -> Value {
 	json!({ "type": "object", "properties": {}, "required": [] })
 }
@@ -170,6 +199,26 @@ pub fn onchain_send_schema() -> Value {
 			}
 		},
 		"required": ["address", "amount_sats"]
+	})
+}
+
+/// Replace an eligible on-chain payment using RBF.
+pub fn onchain_bump_fee_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {
+			"payment_id": {
+				"type": "string",
+				"pattern": "^[0-9a-fA-F]{64}$",
+				"description": "Payment ID from list_payments: 32 bytes encoded as hex, not the transaction ID"
+			},
+			"fee_rate_sat_per_vb": {
+				"type": "integer",
+				"minimum": 1,
+				"description": "Absolute fee rate in sat/vB, not an increment. Must meet the RBF minimum. If omitted, LDK Node selects the rate"
+			}
+		},
+		"required": ["payment_id"]
 	})
 }
 
@@ -287,6 +336,54 @@ pub fn bolt11_receive_variable_amount_via_jit_channel_schema() -> Value {
 	})
 }
 
+pub fn bolt11_receive_via_jit_channel_for_hash_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {
+			"amount_msat": {
+				"type": "integer",
+				"description": "The amount in millisatoshis to request"
+			},
+			"description": bolt11_invoice_description_schema(),
+			"expiry_secs": {
+				"type": "integer",
+				"description": "Invoice expiry time in seconds (defaults to 86400 if omitted or 0)"
+			},
+			"max_total_lsp_fee_limit_msat": {
+				"type": "integer",
+				"description": "Optional upper bound for the total fee an LSP may deduct when opening the JIT channel"
+			},
+			"payment_hash": {
+				"type": "string",
+				"description": "The hex-encoded 32-byte payment hash to use for the invoice"
+			}
+		},
+		"required": ["amount_msat", "payment_hash"]
+	})
+}
+
+pub fn bolt11_receive_variable_amount_via_jit_channel_for_hash_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {
+			"description": bolt11_invoice_description_schema(),
+			"expiry_secs": {
+				"type": "integer",
+				"description": "Invoice expiry time in seconds (defaults to 86400 if omitted or 0)"
+			},
+			"max_proportional_lsp_fee_limit_ppm_msat": {
+				"type": "integer",
+				"description": "Optional upper bound for the proportional fee, in parts-per-million millisatoshis, that an LSP may deduct when opening the JIT channel"
+			},
+			"payment_hash": {
+				"type": "string",
+				"description": "The hex-encoded 32-byte payment hash to use for the invoice"
+			}
+		},
+		"required": ["payment_hash"]
+	})
+}
+
 pub fn bolt11_send_schema() -> Value {
 	json!({
 		"type": "object",
@@ -298,6 +395,24 @@ pub fn bolt11_send_schema() -> Value {
 			"amount_msat": {
 				"type": "integer",
 				"description": "Amount in millisatoshis. Required when paying a zero-amount invoice"
+			},
+			"route_parameters": route_parameters_config_schema()
+		},
+		"required": ["invoice"]
+	})
+}
+
+pub fn bolt11_send_probes_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {
+			"invoice": {
+				"type": "string",
+				"description": "A BOLT11 invoice to probe routes for"
+			},
+			"amount_msat": {
+				"type": "integer",
+				"description": "Optional amount in millisatoshis to probe with; set this for a variable-amount invoice"
 			},
 			"route_parameters": route_parameters_config_schema()
 		},
@@ -333,18 +448,17 @@ pub fn bolt12_receive_schema() -> Value {
 			},
 			"amount_msat": {
 				"type": "integer",
-				"description": "Amount in millisatoshis. If unset, a variable-amount offer is returned"
+				"description": "Amount in millisatoshis to request per item. If unset, a variable-amount offer is returned"
 			},
 			"expiry_secs": {
 				"type": "integer",
-				"description": "Offer expiry time in seconds"
+				"description": "Offer expiry time in seconds. If unset, the offer never expires"
 			},
 			"quantity": {
 				"type": "integer",
-				"description": "Number of items requested. Can only be set for fixed-amount offers"
+				"description": "Maximum number of items a payer may request in a single payment. Does not limit how many times the offer can be paid. Can only be set for fixed-amount offers"
 			}
-		},
-		"required": ["description"]
+		}
 	})
 }
 
@@ -487,6 +601,23 @@ pub fn spontaneous_send_schema() -> Value {
 	})
 }
 
+pub fn spontaneous_send_probes_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {
+			"amount_msat": {
+				"type": "integer",
+				"description": "The amount in millisatoshis to probe with"
+			},
+			"node_id": {
+				"type": "string",
+				"description": "The hex-encoded public key of the destination node"
+			}
+		},
+		"required": ["amount_msat", "node_id"]
+	})
+}
+
 pub fn unified_send_schema() -> Value {
 	json!({
 		"type": "object",
@@ -588,6 +719,24 @@ pub fn splice_out_schema() -> Value {
 			}
 		},
 		"required": ["user_channel_id", "counterparty_node_id", "splice_amount_sats"]
+	})
+}
+
+/// Only pending splices can be fee-bumped at the pinned LDK Node revision.
+pub fn bump_channel_funding_fee_schema() -> Value {
+	json!({
+		"type": "object",
+		"properties": {
+			"user_channel_id": {
+				"type": "string",
+				"description": "The local user channel ID as a decimal u128 string"
+			},
+			"counterparty_node_id": {
+				"type": "string",
+				"description": "The hex-encoded public key of the channel's peer"
+			}
+		},
+		"required": ["user_channel_id", "counterparty_node_id"]
 	})
 }
 

@@ -18,6 +18,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 pub const GRPC_STATUS_OK: u32 = 0;
 pub const GRPC_STATUS_INVALID_ARGUMENT: u32 = 3;
 pub const GRPC_STATUS_DEADLINE_EXCEEDED: u32 = 4;
+pub const GRPC_STATUS_PERMISSION_DENIED: u32 = 7;
 pub const GRPC_STATUS_FAILED_PRECONDITION: u32 = 9;
 pub const GRPC_STATUS_UNIMPLEMENTED: u32 = 12;
 pub const GRPC_STATUS_INTERNAL: u32 = 13;
@@ -400,10 +401,8 @@ mod tests {
 		for b in 0u8..=127 {
 			let s = String::from(b as char);
 			let encoded = percent_encode(&s);
-			let is_unreserved = b.is_ascii_alphanumeric()
-				|| b == b'-' || b == b'_'
-				|| b == b'.' || b == b'~'
-				|| b == b' ';
+			let is_unreserved =
+				b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b' ');
 			if is_unreserved {
 				assert_eq!(encoded, s, "byte {b:#04x} ({}) should pass through", b as char);
 			} else {

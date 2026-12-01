@@ -11,23 +11,28 @@ use std::io::{BufRead, BufReader, Write};
 
 use serde_json::{json, Value};
 
-const NUM_TOOLS: usize = 46;
+const NUM_TOOLS: usize = 56;
 const EXPECTED_TOOLS: [&str; NUM_TOOLS] = [
 	"bolt11_claim_for_id",
 	"bolt11_fail_for_id",
 	"bolt11_receive",
 	"bolt11_receive_for_hash",
 	"bolt11_receive_variable_amount_via_jit_channel",
+	"bolt11_receive_variable_amount_via_jit_channel_for_hash",
 	"bolt11_receive_via_jit_channel",
+	"bolt11_receive_via_jit_channel_for_hash",
 	"bolt11_send",
+	"bolt11_send_probes",
 	"bolt11_send_underpaying",
 	"bolt12_create_payer_proof",
 	"bolt12_receive",
 	"bolt12_receive_refund",
 	"bolt12_send",
 	"bolt12_send_refund",
+	"bump_channel_funding_fee",
 	"close_channel",
 	"connect_peer",
+	"create_macaroon",
 	"decode_invoice",
 	"decode_offer",
 	"disconnect_peer",
@@ -36,10 +41,12 @@ const EXPECTED_TOOLS: [&str; NUM_TOOLS] = [
 	"get_balances",
 	"get_node_info",
 	"get_payment_details",
+	"get_permissions",
 	"graph_get_channel",
 	"graph_get_node",
 	"graph_list_channels",
 	"graph_list_nodes",
+	"list_macaroons",
 	"list_channels",
 	"get_forwarded_payment_details",
 	"get_forwarded_payment_tracking_mode",
@@ -49,13 +56,16 @@ const EXPECTED_TOOLS: [&str; NUM_TOOLS] = [
 	"list_forwarded_payments",
 	"list_payments",
 	"list_peers",
+	"onchain_bump_fee",
 	"onchain_receive",
 	"onchain_send",
 	"open_channel",
+	"revoke_macaroon",
 	"sign_message",
 	"splice_in",
 	"splice_out",
 	"spontaneous_send",
+	"spontaneous_send_probes",
 	"unified_send",
 	"update_channel_config",
 	"verify_signature",
@@ -79,7 +89,7 @@ impl McpProcess {
 	fn spawn() -> Self {
 		let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ldk-server-mcp"))
 			.env("LDK_BASE_URL", "localhost:19999")
-			.env("LDK_API_KEY", "deadbeef")
+			.env("LDK_MACAROON", "0201000207746573742d6964000006203846eea2ed59d53650493222c2380a3540668ade20044e28f9cb1e0b5b4e4429")
 			.env("LDK_TLS_CERT_PATH", test_cert_path())
 			.stdin(std::process::Stdio::piped())
 			.stdout(std::process::Stdio::piped())
@@ -186,6 +196,36 @@ fn test_tools_list() {
 		EXPECTED_TOOLS.iter().map(|name| name.to_string()).collect::<Vec<_>>();
 	expected_tool_names.sort();
 	assert_eq!(tool_names, expected_tool_names, "Tool names drifted from the expected API surface");
+	let mut unary_rpc_tools: Vec<_> = include_str!("../../ldk-server-grpc/src/proto/api.proto")
+		.lines()
+		.filter_map(|line| {
+			let mut words = line.split_whitespace();
+			if words.next() != Some("rpc") || line.contains("returns (stream ") {
+				return None;
+			}
+			let method = words.next().unwrap().split('(').next().unwrap();
+			let mut name = String::new();
+			for (index, ch) in method.chars().enumerate() {
+				if index > 0 && ch.is_ascii_uppercase() {
+					name.push('_');
+				}
+				name.push(ch.to_ascii_lowercase());
+			}
+			Some(name)
+		})
+		.collect();
+	unary_rpc_tools.sort();
+	assert_eq!(tool_names, unary_rpc_tools, "Every unary RPC must have an MCP tool");
+
+	let onchain = tools.iter().find(|tool| tool["name"] == "onchain_bump_fee").unwrap();
+	assert_eq!(onchain["inputSchema"]["required"], json!(["payment_id"]));
+	assert_eq!(onchain["inputSchema"]["properties"]["fee_rate_sat_per_vb"]["minimum"], 1);
+	let splice = tools.iter().find(|tool| tool["name"] == "bump_channel_funding_fee").unwrap();
+	assert_eq!(
+		splice["inputSchema"]["required"],
+		json!(["user_channel_id", "counterparty_node_id"])
+	);
+	assert_eq!(splice["inputSchema"]["properties"].as_object().unwrap().len(), 2);
 
 	for tool in tools {
 		assert!(tool["name"].is_string(), "Tool missing name");
@@ -296,6 +336,29 @@ fn test_bolt11_receive_for_hash_unreachable() {
 		"bolt11_receive_for_hash",
 		json!({
 			"payment_hash": "00".repeat(32),
+			"description": "test hodl"
+		}),
+	);
+}
+
+#[test]
+fn test_bolt11_receive_variable_amount_via_jit_channel_for_hash_unreachable() {
+	assert_unreachable_tool(
+		"bolt11_receive_variable_amount_via_jit_channel_for_hash",
+		json!({
+			"payment_hash": "00".repeat(32),
+			"description": "test hodl"
+		}),
+	);
+}
+
+#[test]
+fn test_bolt11_receive_via_jit_channel_for_hash_unreachable() {
+	assert_unreachable_tool(
+		"bolt11_receive_via_jit_channel_for_hash",
+		json!({
+			"payment_hash": "00".repeat(32),
+			"amount_msat": 1000,
 			"description": "test hodl"
 		}),
 	);
