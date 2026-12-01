@@ -1445,7 +1445,13 @@ async fn test_cli_bolt12_refund() {
 	let output = run_cli(&server_a, &["bolt12-refund-receive", refund_str]);
 	let payment_hash = output["payment_hash"].as_str().unwrap();
 	let bolt12_invoice = output["bolt12_invoice"].as_str().unwrap();
-	assert_eq!(bolt12_invoice.len(), 64 * 2, "expected hex-encoded BOLT12 invoice");
+	assert!(
+		bolt12_invoice.len() > 64
+			&& bolt12_invoice.len() % 2 == 0
+			&& bolt12_invoice.bytes().all(|byte| byte.is_ascii_hexdigit()),
+		"expected hex-encoded BOLT12 invoice, got length {}",
+		bolt12_invoice.len()
+	);
 	let event_a = wait_for_event(&mut events_a, |e| matches!(e, Event::PaymentReceived(_))).await;
 	let Some(Event::PaymentReceived(payment_received)) = event_a.event else {
 		panic!("expected PaymentReceived");
