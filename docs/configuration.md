@@ -139,6 +139,7 @@ The section accepts these fields:
 | `max_locked_msat` | Optional. The default is `100000000` (100,000 satoshis). | Limits the total amount and pending fees of in-flight probes. The service skips a probe that exceeds the remaining limit. Built-in probes use 1,000,000 through 10,000,000 millisatoshis before routing fees. |
 | `diversity_penalty_msat` | Optional. The default is `0`. | Adds a virtual routing cost to recently probed channels. The service does not pay this amount. The cost decreases to zero over 24 hours and encourages different paths. This field only affects `"high_degree"`. |
 | `cooldown_secs` | Optional. The default is `3600`. | Sets the time before `"high_degree"` can select the same destination again. The strategy starts a new cycle immediately after it probes all destinations. |
+| `min_amount_msat`, `max_amount_msat` | Optional, but must be set together. The defaults are `1000000` and `10000000`. | Set the bounds each built-in probe's amount is uniformly drawn from, before routing fees. Larger amounts teach the scorer about liquidity for larger payments but lock more liquidity per probe, so size `max_locked_msat` accordingly. The minimum must not exceed the maximum. |
 
 ```toml
 [probing]
