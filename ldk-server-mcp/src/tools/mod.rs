@@ -360,7 +360,7 @@ pub fn build_tool_registry() -> ToolRegistry {
 		tool_spec(
 			"bump_channel_funding_fee",
 			BUMP_CHANNEL_FUNDING_FEE_PATH,
-			"Bump a pending splice fee, preserving its amount and destination. No general channel-opening fee bumping or caller-selected fee rate. Returns empty success when initiated",
+			"Bump a pending splice fee, preserving its amount and destination. No general channel-opening fee bumping. Returns empty success when initiated",
 			schema::bump_channel_funding_fee_schema,
 			|client, args| Box::pin(handlers::handle_bump_channel_funding_fee(client, args)),
 		),
