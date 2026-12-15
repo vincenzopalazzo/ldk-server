@@ -216,6 +216,25 @@ You must configure **exactly one** of the following sections:
 > against the blockchain. This means a malicious peer could flood your node with fake channel
 > announcements, consuming memory and disk. If your node is publicly reachable, use bitcoind.
 
+### `[liquidity]`
+
+Set `lsps2_max_total_lsp_fee_limit_msat` to the maximum total fee, in millisatoshis, that an
+LSPS2 liquidity provider may deduct for opening a just-in-time channel. The limit applies to
+all configured LSPS2 liquidity sources, in addition to the fee negotiated for a payment, and to
+both BOLT11 and BOLT12 payments received via JIT channels. If unset, payments whose amount is
+chosen by the payer use the negotiated proportional fee as their limit.
+
+When the amount is known, an LSP's offer is only used if its total fee is within the limit; the
+fee can never exceed the payment amount either way. For a variable-amount BOLT11 invoice, the
+fee an LSP may deduct is limited to the greater of the offer's minimum opening fee and its
+proportional fee on the amount paid, rounded up, and additionally to the value this option had
+when the invoice was created.
+
+```toml
+[liquidity]
+lsps2_max_total_lsp_fee_limit_msat = 5000000
+```
+
 ### `[[liquidity.lsps_client]]`
 
 Registers a Liquidity Service Provider to source inbound liquidity from. Repeat the section
@@ -224,8 +243,12 @@ to register several LSPs. Each LSP's supported protocols are discovered on start
 currently supports LSPS2 only, so an LSP that does not advertise it is registered but unused.
 
 When at least one LSPS2-capable LSP is configured, the `Bolt11ReceiveViaJitChannel`, 
-`Bolt11ReceiveVariableAmountViaJitChannel`, `Bolt11ReceiveViaJitChannelForHash` and `Bolt11ReceiveVariableAmountViaJitChannelForHash` RPCs become available, and the cheapest fee offer
-across all LSPS2-capable LSPs is selected per invoice.
+`Bolt11ReceiveVariableAmountViaJitChannel`, `Bolt11ReceiveViaJitChannelForHash` and `Bolt11ReceiveVariableAmountViaJitChannelForHash` RPCs become available. An invoice
+uses a JIT channel lease negotiated ahead of time if a suitable one is on hand. Otherwise, the
+cheapest offer across all LSPS2-capable LSPs is selected: by total fee when the amount is known,
+and by proportional fee rate for a variable-amount BOLT11 invoice. BOLT12 offers are then also received
+through a JIT channel when existing inbound liquidity is insufficient, with the LSP's opening
+fee deducted from the amount received.
 
 Requires each LSP's public key and address. Some LSPs also require an authentication token.
 `trust_peer_0conf` is required and controls whether 0-confirmation channels from that LSP are
